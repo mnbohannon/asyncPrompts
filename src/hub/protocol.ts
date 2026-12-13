@@ -12,6 +12,7 @@
 import { readFileSync } from 'node:fs';
 import type { Readable, Writable } from 'node:stream';
 import { z } from 'zod';
+import { eventSchema } from './decision-channel.js';
 import type { Hello } from './hub.js';
 
 /** Bumped only when this protocol changes (the npm version is ignored). 2: summarize (tool, events, item view). */
@@ -43,7 +44,17 @@ export const MAX_LINE_BYTES = 8 * 1024 * 1024;
  */
 export const MAX_WRITE_BUFFER_BYTES = 4 * MAX_LINE_BYTES;
 
-export type ReplyErrorCode = 'protocol' | 'internal' | 'unreadable';
+const replyCode = z.enum([
+  'protocol',
+  'internal',
+  'unreadable',
+  'invalid',
+  'conflict',
+  'not_found',
+  'invalid_state',
+  'unavailable',
+]);
+export type ReplyErrorCode = z.infer<typeof replyCode>;
 
 const limitWindow = z.object({ usedPct: z.number(), resetsAt: z.number() });
 /** A status line report (src/statusline.ts); fields it doesn't know are dropped. */
@@ -74,6 +85,8 @@ export const helloSchema = z.object({
   delivery: z.enum(['auto', 'channel', 'poll']),
   sessionName: z.string(),
   harness: z.literal('omp').optional(),
+  decisions: z.number().int().optional(),
+  route: z.tuple([z.string().min(1).max(512), z.string().min(1).max(128)]).optional(),
   allowOpen: z.boolean(),
 }) satisfies z.ZodType<Hello>;
 
@@ -87,18 +100,10 @@ const thinMessage = z.discriminatedUnion('t', [
     roots: z.array(z.string()),
   }),
   z.object({ t: z.literal('questions'), id }),
-  z.object({
-    t: z.literal('answer'),
-    id,
-    itemId: z.string(),
-    revision: z.string(),
-    choice: z.string(),
-    note: z.string(),
-    clientId: z.string(),
-  }),
-  z.object({ t: z.literal('withdraw'), id, itemId: z.string() }),
+  z.object({ t: z.literal('decision'), id, command: z.unknown() }),
+  z.object({ t: z.literal('inbox'), id, force: z.boolean() }),
   z.object({ t: z.literal('cancel'), id }),
-  z.object({ t: z.literal('pushed'), pushId: id, ok: z.boolean() }),
+  z.object({ t: z.literal('pushed'), pushId: id, ok: z.boolean(), eventId: z.string().optional() }),
   z.object({
     t: z.literal('activity'),
     claudePid: z.number().int().optional(),
@@ -125,7 +130,7 @@ const hubMessage = z.union([
     id,
     ok: z.literal(false),
     error: z.object({
-      code: z.enum(['protocol', 'internal', 'unreadable'] satisfies ReplyErrorCode[]),
+      code: replyCode,
       message: z.string(),
       /** With `protocol`: the protocol the hub speaks, so the client can tell who is newer. */
       protocol: z.number().int().optional(),
@@ -134,6 +139,7 @@ const hubMessage = z.union([
     }),
   }),
   z.object({ t: z.literal('push'), pushId: id, content: z.string(), meta }),
+  z.object({ t: z.literal('event'), pushId: id, event: eventSchema }),
 ]);
 
 export type ThinMessage = z.infer<typeof thinMessage>;

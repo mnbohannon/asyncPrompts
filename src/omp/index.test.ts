@@ -104,12 +104,12 @@ async function post() {
   const { id } = posted.details;
   const store = hub.project(projectKey(home))!.store;
   expect(store.get(id)?.title).toBe(question.title);
-  return { id, store };
+  return { id, store, revision: store.get(id)!.thread[0]!.id };
 }
 
 it('returns before a decision, rejects model answers and accepts an explicit terminal choice and note', async () => {
-  const { id, store } = await post();
-  await expect(agent.run('question_update', { id, answer: 'square' })).rejects.toThrow();
+  const { id, store, revision } = await post();
+  await expect(agent.run('question_update', { id, revision, answer: 'square' })).rejects.toThrow();
   await expect(agent.run('ask_async', { ...question, op: 'answer', id })).rejects.toThrow();
   expect(store.get(id)?.thread).toHaveLength(1);
   agent.ctx.ui.confirm = async () => false;
@@ -123,7 +123,11 @@ it('returns before a decision, rejects model answers and accepts an explicit ter
       details: expect.objectContaining({
         id,
         choice: { id: 'circle', label: 'Round' },
-        text: 'Keep this note.',
+        submission: expect.objectContaining({
+          note: 'Keep this note.',
+          revision,
+          answers: [{ fieldId: 'choice', value: 'circle' }],
+        }),
       }),
     }),
     { triggerTurn: true },
@@ -131,35 +135,61 @@ it('returns before a decision, rejects model answers and accepts an explicit ter
 });
 
 it('keeps a clarification open and treats withdrawal as no decision', async () => {
-  const { id, store } = await post();
+  const { id, store, revision } = await post();
   agent.ctx.isIdle = () => false;
-  store.humanReply(id, { text: 'Why a square?' });
+  store.humanReply(id, { text: 'Why a square?', revision, clientId: 'clarify' });
   await vi.waitFor(() =>
     expect(agent.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ content: expect.stringContaining('not a decision') }),
       { deliverAs: 'aside' },
     ),
   );
-  await agent.run('question_update', { id, reply: 'It aligns to the grid.' });
+  await agent.run('question_update', { id, revision, reply: 'It aligns to the grid.' });
   expect(store.get(id)?.thread.at(-1)?.text).toBe('It aligns to the grid.');
-  await agent.run('question_update', { id, withdraw: true });
-  expect(() => store.humanReply(id, { choices: ['circle'] })).toThrow();
+  await agent.run('question_update', { id, revision, withdraw: true });
+  expect(() => store.humanReply(id, { revision, clientId: 'late', choices: ['circle'] })).toThrow();
   expect(agent.sendMessage).toHaveBeenCalledTimes(1);
 });
 
 it('keeps an offline answer with the original session, including after extension restart', async () => {
-  const { id, store } = await post();
+  const { id, store, revision } = await post();
   const original = agent.entries.slice();
   agent.switchTo('second');
   await agent.answer();
   expect(agent.ctx.ui.notify).toHaveBeenCalledWith('No open questions.', 'info');
-  store.humanReply(id, { choices: ['square'] });
+  store.humanReply(id, { choices: ['square'], revision, clientId: 'offline' });
   agent.emit('session_shutdown');
   expect(agent.sendMessage).not.toHaveBeenCalled();
   agent = interactive(home, original);
   agent.emit('session_start');
   await vi.waitFor(() => expect(store.get(id)?.thread.at(-1)?.delivery).toBe('delivered'));
   expect(agent.sendMessage).toHaveBeenCalledTimes(1);
+});
+
+it('confirms a lost receipt only from a matching entry on the restored branch', async () => {
+  const { id, store, revision } = await post();
+  agent.sendMessage.mockImplementation(() => undefined);
+  store.humanReply(id, { choices: ['circle'], clientId: 'saved', revision });
+  await vi.waitFor(() => expect(agent.sendMessage).toHaveBeenCalledTimes(1));
+  const payload = agent.sendMessage.mock.calls[0]![0];
+  agent.emit('session_shutdown');
+  const entries = agent.entries.slice();
+  entries.push({
+    type: 'custom_message',
+    customType: payload.customType,
+    details: { ...payload.details, id: 'different' },
+  });
+  agent = interactive(home, entries);
+  agent.emit('session_start');
+  await agent.answer();
+  expect(store.get(id)?.thread.at(-1)?.delivery).toBe('pushed');
+  expect(agent.sendMessage).not.toHaveBeenCalled();
+  agent.emit('session_shutdown');
+  entries.push({ type: 'custom_message', ...payload });
+  agent = interactive(home, entries);
+  agent.emit('session_start');
+  await vi.waitFor(() => expect(store.get(id)?.thread.at(-1)?.delivery).toBe('delivered'));
+  expect(agent.sendMessage).not.toHaveBeenCalled();
 });
 
 it('does not submit a decision from a different branch or an obsolete terminal dialog', async () => {
@@ -181,12 +211,20 @@ it('requires a matching journal event, not a send call, and respects an explicit
   agent.entries.push({ type: 'message', message: { role: 'assistant', stopReason: 'aborted' } });
   agent.sendMessage.mockReset();
   agent.sendMessage.mockImplementation(() => undefined);
-  const reply = JSON.stringify({
+  const reply = {
     id: 'item',
+    questionId: 'question',
+    revision: 'first',
     title: 'Pick',
     blockedWork: 'Draw',
-    message: { id: 'event', author: 'human', event: 'reply', choices: [{ id: 'a', label: 'A' }] },
-  });
+    kind: 'decision' as const,
+    eventId: 'event',
+    submission: {
+      revision: 'first',
+      clientId: 'submission',
+      answers: [{ fieldId: 'choice', value: 'a' }],
+    },
+  };
   const missing = expect(delivery.accept(reply)).rejects.toThrow('No OMP receipt');
   expect(agent.sendMessage.mock.calls[0]?.[1]).toEqual({ triggerTurn: false });
   await vi.advanceTimersByTimeAsync(15000);

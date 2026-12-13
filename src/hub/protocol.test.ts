@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
+import type { Form } from '../core/decisions.js';
 import { log } from '../log.js';
 import { HubClient, HubError } from './client.js';
+import { DECISION_VERSION, type DecisionEvent, decisionOwner } from './decision-channel.js';
 import { type Hello, Hub, UNREADABLE_MESSAGE } from './hub.js';
 import { projectKey } from './persist.js';
 import { MAX_LINE_BYTES, PROTOCOL_VERSION, readLines } from './protocol.js';
@@ -111,6 +113,56 @@ const card = (id: string) => ({
 
 const signal = () => new AbortController().signal;
 const textOf = (r: { content: { type: string; text?: string }[] }) => r.content[0]?.text ?? '';
+
+const omp = (branch: string): Hello => {
+  const route: [string, string] = ['session', branch];
+  return hello({
+    harness: 'omp',
+    decisions: DECISION_VERSION,
+    route,
+    sessionId: decisionOwner(route),
+    delivery: 'channel',
+  });
+};
+
+const form: Form = {
+  id: 'storage',
+  title: 'Choose a database',
+  background: 'Save data for the next run.',
+  blockedWork: 'Create tables.',
+  fields: [
+    {
+      id: 'db',
+      kind: 'single_choice',
+      required: true,
+      label: 'Database',
+      options: [
+        { id: 'pg', label: 'Postgres' },
+        { id: 'lite', label: 'SQLite' },
+      ],
+    },
+  ],
+};
+
+async function browser(key: string) {
+  const link = new URL(hub.shareUrl(key));
+  const code = new URLSearchParams(link.hash.slice(1)).get('code');
+  const session = await fetch(`${link.origin}/api/session`, {
+    method: 'POST',
+    headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+    body: JSON.stringify({ code }),
+  });
+  const { token } = (await session.json()) as { token: string };
+  return async (id: string, body: object, path = 'submissions') => {
+    const response = await fetch(`${link.origin}/api/p/${key}/items/${id}/${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    await response.arrayBuffer();
+    return response.status;
+  };
+}
 
 describe('socket protocol', () => {
   it('hello + call ask round-trips', async () => {
@@ -569,196 +621,339 @@ describe('socket protocol', () => {
     expect(r.lines).toEqual([]); // one-shot, no reply
   });
 
-  it('shares OMP decisions between native and browser answers, with one winner', async () => {
+  it('accepts one grouped answer from HTTP, rejects a stale or competing answer and retains the receipt', async () => {
     await serve();
     const c = await client();
-    const pushes: unknown[] = [];
-    c.onPush(async (content) => {
-      pushes.push(JSON.parse(content));
+    const pushes: DecisionEvent[] = [];
+    c.onEvent(async (event) => {
+      pushes.push(event);
     });
-    const sessionId = `omp_${'a'.repeat(48)}`;
-    const { projectKey: key } = await c.hello(
-      hello({ sessionId, harness: 'omp', delivery: 'channel' }),
-    );
-    const question = {
-      items: [
-        {
-          id: 'decision-1',
-          kind: 'single_choice',
-          title: 'Choose a database',
-          background: 'A database is needed.',
-          impact: 'This unblocks storage.',
-          options: [
-            { id: 'one', label: 'One' },
-            { id: 'two', label: 'Two' },
-          ],
-          recommendation: 'One is simpler.',
-          priority: 'P2',
-          priority_reason: 'Needed soon.',
-        },
+    const { projectKey: key } = await c.hello(omp('first'));
+    const send = await browser(key);
+    const first = await c.decision({ kind: 'post', form }, signal());
+    const grouped: Form = {
+      ...form,
+      fields: [
+        ...form.fields,
+        { id: 'days', kind: 'number', label: 'Keep for days', required: true, min: 1 },
       ],
     };
-    expect((await c.call('ask', question, [folder], signal())).isError).toBeFalsy();
-    expect((await c.call('ask', question, [folder], signal())).isError).toBe(true);
-    const store = hub.project(key)!.store;
-    const revision = (await c.questions(signal()))[0]!.thread[0]!.id;
-    store.humanReply('decision-1', { text: 'Please explain.', clientId: 'browser-clarify' });
-    await until(() => pushes.length === 1);
-    expect(pushes[0]).toMatchObject({
-      id: 'decision-1',
-      blockedWork: 'This unblocks storage.',
-      message: { text: 'Please explain.' },
-    });
-    await c.answer('decision-1', revision, 'two', 'A note', 'terminal-answer', signal());
-    await until(() => pushes.length === 2);
-    expect(pushes[1]).toMatchObject({
-      message: { text: 'A note', choices: [{ id: 'two', label: 'Two' }] },
-    });
-    expect(() => store.humanReply('decision-1', { choices: ['one'], revision })).toThrow();
-    await expect(
-      c.answer('decision-1', revision, 'two', 'A note', 'terminal-answer', signal()),
-    ).resolves.toBeUndefined();
-    await until(() => store.get('decision-1')!.thread.at(-1)!.delivery === 'delivered');
-    expect(await c.questions(signal())).toEqual([]);
-  });
-
-  it('keeps uncertain pushes visible without retry and protects offline OMP cards', async () => {
-    await serve();
-    const c = await client();
-    let pushes = 0;
-    c.onPush(async () => {
-      pushes++;
-      throw new Error('receipt unknown');
-    });
-    const sessionId = `omp_${'b'.repeat(48)}`;
-    const { projectKey: key } = await c.hello(
-      hello({ sessionId, harness: 'omp', delivery: 'channel' }),
+    const { id, revision } = await c.decision(
+      { kind: 'post', form: grouped, previousRevision: first.revision },
+      signal(),
     );
-    const question = {
-      items: [
-        {
-          id: 'decision-2',
-          kind: 'single_choice',
-          title: 'Choose',
-          background: 'Choose one option.',
-          options: [
-            { id: 'a', label: 'A' },
-            { id: 'b', label: 'B' },
-          ],
-          priority: 'P2',
-          priority_reason: 'Needed soon.',
-        },
+    expect(id).toBe(first.id);
+    expect(revision).not.toBe(first.revision);
+    const submission = {
+      revision,
+      clientId: 'browser',
+      answers: [
+        { fieldId: 'db', value: 'pg', optionNotes: { pg: 'Use a replica.' } },
+        { fieldId: 'days', value: 7, note: 'One week.' },
       ],
+      note: 'Use the test cluster.',
     };
-    await c.call('ask', question, [folder], signal());
-    const store = hub.project(key)!.store;
-    const revision = store.get('decision-2')!.thread[0]!.id;
-    await c.answer('decision-2', revision, 'a', '', 'first', signal());
-    await until(() => pushes === 1);
-    c.close();
-    const other = await client();
-    await other.hello(hello({ delivery: 'poll' }));
-    expect(textOf(await other.call('get_updates', {}, [folder], signal()))).not.toContain(
-      'decision-2',
-    );
+    expect(await send(id, { ...submission, revision: first.revision })).toBe(409);
+    expect(await send(id, { ...submission, answers: submission.answers.slice(0, 1) })).toBe(400);
     expect(
-      (await other.call('reply', { item_id: 'decision-2', text: 'take over' }, [folder], signal()))
-        .isError,
-    ).toBe(true);
-    const again = await client();
-    again.onPush(async () => {
-      pushes++;
+      await send(id, { revision, clientId: 'question', text: 'Which region?' }, 'messages'),
+    ).toBe(201);
+    await until(() => pushes.length === 1);
+    expect(pushes[0]).toMatchObject({ id, revision, kind: 'clarification', text: 'Which region?' });
+    const store = hub.project(key)!.store;
+    expect(store.get(id)?.resolution.state).toBe('open');
+    await c.decision(
+      { kind: 'reply', itemId: id, revision, text: 'Use the nearest region.' },
+      signal(),
+    );
+    expect(await send(id, submission)).toBe(201);
+    expect(await send(id, submission)).toBe(200);
+    expect(await send(id, { ...submission, note: 'Changed' })).toBe(409);
+    await expect(
+      c.decision(
+        { kind: 'submit', itemId: id, submission: { ...submission, clientId: 'terminal' } },
+        signal(),
+      ),
+    ).rejects.toThrow();
+    await until(() => store.get(id)?.thread.at(-1)?.delivery === 'delivered');
+    expect(pushes).toHaveLength(2);
+    expect(pushes[1]).toMatchObject({
+      id,
+      questionId: form.id,
+      revision,
+      kind: 'decision',
+      submission,
     });
-    await again.hello(hello({ sessionId, harness: 'omp', delivery: 'channel' }));
-    expect((await again.questions(signal()))[0]?.thread.at(-1)?.delivery).toBe('pushed');
-    expect(pushes).toBe(1);
-    expect(store.clearResolved()).not.toContain('decision-2');
+    expect(await c.questions(signal())).toEqual([]);
+    expect(hub.project(key)!.files.load().state?.items[0]?.thread.at(-1)).toMatchObject({
+      id: pushes[1]?.eventId,
+      submission,
+      delivery: 'delivered',
+    });
   });
 
-  it('persists an offline browser answer and delivers it when its owner returns', async () => {
+  it('keeps the same local ID separate across branches and prevents adoption through every MCP write', async () => {
+    await serve();
+    const a = await client();
+    const b = await client();
+    const mcp = await client();
+    const { projectKey: key } = await a.hello(omp('first'));
+    await b.hello(omp('second'));
+    await mcp.hello(hello({ delivery: 'poll' }));
+    const first = await a.decision({ kind: 'post', form }, signal());
+    const second = await b.decision({ kind: 'post', form }, signal());
+    expect(first.id).not.toBe(second.id);
+    const project = hub.project(key)!;
+    a.close();
+    await until(() => !project.isLive(omp('first').sessionId));
+    const target = { itemId: first.id, revision: first.revision };
+    await expect(b.decision({ kind: 'withdraw', ...target }, signal())).rejects.toThrow();
+    await expect(
+      b.decision({ kind: 'reply', ...target, text: 'mine' }, signal()),
+    ).rejects.toThrow();
+    const submission = {
+      clientId: 'answer',
+      revision: first.revision,
+      answers: [{ fieldId: 'db', value: 'pg' }],
+    };
+    await expect(
+      b.decision({ kind: 'submit', itemId: first.id, submission }, signal()),
+    ).rejects.toThrow();
+    await expect(mcp.decision({ kind: 'post', form }, signal())).rejects.toThrow();
+    const item_id = first.id;
+    const call = (name: Parameters<HubClient['call']>[0], args: object) =>
+      mcp.call(name, args, [folder], signal());
+    for (const [name, args] of [
+      ['ask', card(item_id)],
+      ['reply', { item_id, text: 'Mine' }],
+      ['resolve', { item_id, action: 'propose' }],
+      ['set_status', { item_id, status: 'working' }],
+      ['summarize', { item_id, summary: 'Mine' }],
+    ] as const)
+      expect((await call(name, args)).isError).toBe(true);
+    expect(textOf(await call('list_items', { item_id }))).not.toContain(item_id);
+    expect(project.store.get(item_id)?.thread).toHaveLength(1);
+    expect(project.store.get(item_id)?.owner).toBe(omp('first').sessionId);
+    const send = await browser(key);
+    expect(await send(first.id, submission)).toBe(201);
+    await call('ask', card(form.id));
+    project.store.humanReply(form.id, { text: 'Ordinary reply' });
+    const updates = textOf(await call('get_updates', {}));
+    expect(updates).toContain('Ordinary reply');
+    expect(updates).not.toContain(first.id);
+    expect(project.store.get(first.id)?.thread.at(-1)?.delivery).toBe('pending');
+    expect((await b.questions(signal())).map((q) => q.id)).toEqual([second.id]);
+  });
+
+  it('persists uncertain pushes through a hub restart and reconciles only an exact receipt', async () => {
     await serve();
     const c = await client();
-    const sessionId = `omp_${'d'.repeat(48)}`;
-    const { projectKey: key } = await c.hello(
-      hello({ sessionId, harness: 'omp', delivery: 'channel' }),
+    const pushes: DecisionEvent[] = [];
+    c.onEvent(async (event) => {
+      pushes.push(event);
+      throw new Error('Receipt unknown');
+    });
+    const route = omp('first');
+    const { projectKey: key } = await c.hello(route);
+    const { id, revision } = await c.decision({ kind: 'post', form }, signal());
+    const submission = {
+      revision,
+      answers: [{ fieldId: 'db', value: 'pg' }],
+      note: 'One writer',
+      clientId: 'terminal',
+    };
+    const submit = { kind: 'submit' as const, itemId: id, submission };
+    const { eventId } = await c.decision(submit, signal());
+    await until(() => pushes.length === 1);
+    expect(pushes[0]).toMatchObject({ id, eventId, kind: 'decision', submission });
+    expect(hub.project(key)!.files.load().state?.items[0]?.thread.at(-1)?.delivery).toBe('pushed');
+    c.close();
+    await stop?.();
+    await hub.close();
+    hub = new Hub({ home, port: 0, webRoot: undefined });
+    await hub.start();
+    await serve();
+    const again = await client();
+    again.onEvent(async (event) => {
+      pushes.push(event);
+    });
+    await again.hello(route);
+    expect((await again.questions(signal()))[0]?.thread.at(-1)?.delivery).toBe('pushed');
+    expect(await again.decision(submit, signal())).toMatchObject({ duplicate: true, eventId });
+    const send = await browser(key);
+    expect(await send(id, { ...submission, clientId: 'browser' })).toBe(409);
+    expect(hub.project(key)!.store.clearResolved()).not.toContain(id);
+    const receipt = { kind: 'receipt' as const, itemId: id, revision, eventId };
+    await expect(again.decision({ ...receipt, eventId: 'missing' }, signal())).rejects.toThrow();
+    expect(await again.decision(receipt, signal())).toMatchObject({ eventId, duplicate: false });
+    expect(await again.decision(receipt, signal())).toMatchObject({ eventId, duplicate: true });
+    expect(await again.questions(signal())).toEqual([]);
+    expect(pushes).toHaveLength(1);
+  });
+
+  it('delivers an offline answer only when its owner returns', async () => {
+    await serve();
+    const c = await client();
+    const route = omp('offline');
+    const { projectKey: key } = await c.hello(route);
+    const { id, revision } = await c.decision({ kind: 'post', form }, signal());
+    const project = hub.project(key)!;
+    const send = await browser(key);
+    c.close();
+    await until(() => project.sessions.size === 0);
+    expect(
+      await send(
+        id,
+        { revision, choices: ['lite'], text: 'Offline note', clientId: 'offline-answer' },
+        'messages',
+      ),
+    ).toBe(201);
+    expect(project.files.load().state?.items[0]?.thread.at(-1)?.delivery).toBe('pending');
+    const received: DecisionEvent[] = [];
+    const again = await client();
+    again.onEvent(async (event) => {
+      received.push(event);
+    });
+    await again.hello(route);
+    await until(() => project.store.get(id)?.thread.at(-1)?.delivery === 'delivered');
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      id,
+      kind: 'decision',
+      submission: { answers: [{ fieldId: 'db', value: 'lite' }], note: 'Offline note' },
+    });
+  });
+
+  it('does not acknowledge, expose or deliver a decision that fails to reach disk', async () => {
+    await serve();
+    const c = await client();
+    const received: DecisionEvent[] = [];
+    c.onEvent(async (event) => {
+      received.push(event);
+    });
+    const { projectKey: key } = await c.hello(omp('disk'));
+    const { id, revision } = await c.decision({ kind: 'post', form }, signal());
+    const project = hub.project(key)!;
+    const send = await browser(key);
+    const answer = { revision, clientId: 'submission', answers: [{ fieldId: 'db', value: 'pg' }] };
+    const failure = vi.spyOn(project.files, 'flush').mockImplementationOnce(() => {
+      throw new Error('Disk full');
+    });
+    expect(await send(id, answer)).toBe(503);
+    failure.mockRestore();
+    expect(project.store.get(id)?.resolution.state).toBe('open');
+    expect(project.files.load().state?.items[0]?.resolution.state).toBe('open');
+    expect(received).toEqual([]);
+    expect(await send(id, answer)).toBe(201);
+    await until(() => received.length === 1);
+    expect(received[0]).toMatchObject({ kind: 'decision', submission: answer });
+  });
+
+  it('ignores an acknowledgement for another event on the same socket', async () => {
+    await serve();
+    const r = await raw();
+    const route = omp('receipt');
+    r.send(JSON.stringify({ t: 'hello', id: 1, hello: route }));
+    await until(() => r.lines.length === 1);
+    const project = hub.project(projectKey(folder))!;
+    const item = project.store.postForm(route.sessionId, form);
+    const revision = item.thread[0]!.id;
+    project.store.submit(item.id, {
+      revision,
+      clientId: 'wrong-receipt',
+      answers: [{ fieldId: 'db', value: 'pg' }],
+    });
+    await until(() => r.lines.length === 2);
+    const event = r.lines[1] as { pushId: number };
+    r.send(JSON.stringify({ t: 'pushed', pushId: event.pushId, ok: true, eventId: 'wrong' }));
+    await [...project.sessions][0]!.settled();
+    expect(project.files.load().state?.items[0]?.thread.at(-1)?.delivery).toBe('pushed');
+  });
+
+  it('loads an earlier single choice and keeps its history when the project gains structured forms', async () => {
+    const route = omp('original');
+    const key = projectKey(folder);
+    const dir = join(home, 'projects', key);
+    mkdirSync(dir, { recursive: true });
+    const post = { id: 'm1', seq: 1, author: 'agent', event: 'post', at: 1, text: 'Choose' };
+    const old = {
+      id: 'legacy',
+      kind: 'single_choice',
+      title: 'Choose',
+      impact: 'Create tables.',
+      owner: route.sessionId,
+      thread: [post],
+      resolution: { state: 'open' },
+      optionsVersion: 1,
+      options: form.fields[0]!.options,
+      createdAt: 1,
+      updatedAt: 1,
+      version: 1,
+    };
+    writeFileSync(
+      join(dir, 'state.json'),
+      JSON.stringify({ schema: 1, seq: 1, path: folder, items: [old] }),
     );
-    await c.call(
-      'ask',
+    await serve();
+    const c = await client();
+    const events: DecisionEvent[] = [];
+    c.onEvent(async (event) => {
+      events.push(event);
+    });
+    await c.hello(route);
+    await c.decision(
       {
-        items: [
-          {
-            id: 'offline',
-            kind: 'single_choice',
-            title: 'Choose',
-            background: 'Choose one.',
-            options: [
-              { id: 'a', label: 'A' },
-              { id: 'b', label: 'B' },
-            ],
-            priority: 'P2',
-            priority_reason: 'Needed soon.',
-          },
-        ],
+        kind: 'submit',
+        itemId: old.id,
+        submission: {
+          revision: post.id,
+          clientId: 'legacy-choice',
+          answers: [{ fieldId: 'choice', value: 'lite' }],
+        },
       },
-      [folder],
       signal(),
     );
     const project = hub.project(key)!;
-    c.close();
-    await until(() => project.sessions.size === 0);
-    project.store.humanReply('offline', {
-      choices: ['b'],
-      text: 'Offline note',
-      clientId: 'offline-answer',
+    await until(() => project.store.get(old.id)?.thread.at(-1)?.delivery === 'delivered');
+    expect(events[0]).toMatchObject({
+      id: old.id,
+      kind: 'decision',
+      choice: { id: 'lite', label: 'SQLite' },
     });
-    expect(project.files.load().state?.items[0]?.thread.at(-1)?.delivery).toBe('pending');
-    const received: unknown[] = [];
-    const again = await client();
-    again.onPush(async (content) => {
-      received.push(JSON.parse(content));
-    });
-    await again.hello(hello({ sessionId, harness: 'omp', delivery: 'channel' }));
-    await until(() => received.length === 1);
-    expect(received[0]).toMatchObject({
-      id: 'offline',
-      message: { choices: [{ id: 'b' }], text: 'Offline note' },
-    });
-    await until(() => project.store.get('offline')!.thread.at(-1)!.delivery === 'delivered');
+    const { id } = await c.decision({ kind: 'post', form }, signal());
+    const saved = project.files.load().state!;
+    expect(saved.items.find((item) => item.id === old.id)?.thread[0]).toEqual(post);
+    expect(saved.items.find((item) => item.id === id)?.form).toEqual(form);
   });
 
-  it('rejects reserved identities and withdraws only open owned questions', async () => {
+  it('refuses an incompatible client or a false branch and invalidates a withdrawn form', async () => {
     await serve();
-    const invalid = await client();
-    await expect(invalid.hello(hello({ sessionId: `omp_${'c'.repeat(48)}` }))).rejects.toThrow();
+    const route = omp('first');
+    for (const invalid of [
+      hello({ sessionId: route.sessionId }),
+      { ...route, decisions: undefined },
+      { ...route, decisions: DECISION_VERSION + 1 },
+      { ...route, route: omp('other').route },
+    ]) {
+      const c = await client();
+      await expect(c.hello(invalid)).rejects.toThrow();
+    }
     const c = await client();
-    await c.hello(
-      hello({ sessionId: `omp_${'c'.repeat(48)}`, harness: 'omp', delivery: 'channel' }),
-    );
-    await c.call(
-      'ask',
-      {
-        items: [
-          {
-            id: 'withdraw-me',
-            kind: 'single_choice',
-            title: 'Choose',
-            background: 'Choose one.',
-            options: [
-              { id: 'a', label: 'A' },
-              { id: 'b', label: 'B' },
-            ],
-            priority: 'P2',
-            priority_reason: 'Needed soon.',
-          },
-        ],
-      },
-      [folder],
-      signal(),
-    );
-    const revision = (await c.questions(signal()))[0]!.thread[0]!.id;
-    await c.withdraw('withdraw-me', signal());
-    await expect(c.answer('withdraw-me', revision, 'a', '', 'later', signal())).rejects.toThrow();
-    await expect(c.withdraw('withdraw-me', signal())).rejects.toThrow();
+    await c.hello(route);
+    const { id, revision } = await c.decision({ kind: 'post', form }, signal());
+    const withdraw = { kind: 'withdraw' as const, itemId: id, revision };
+    const withdrawn = await c.decision(withdraw, signal());
+    expect(await c.decision(withdraw, signal())).toEqual({ ...withdrawn, duplicate: true });
+    await expect(
+      c.decision(
+        {
+          kind: 'submit',
+          itemId: id,
+          submission: { revision, clientId: 'late', answers: [{ fieldId: 'db', value: 'pg' }] },
+        },
+        signal(),
+      ),
+    ).rejects.toThrow();
     expect(await c.questions(signal())).toEqual([]);
   });
 

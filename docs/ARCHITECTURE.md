@@ -593,7 +593,7 @@ Two kinds of process:
   - A `state.json` that is corrupt, has an unknown `schema`, or holds cards
     without the shape the hub relies on is never rewritten. The project loads empty and read-only, and every tool says
     "asyncPrompts can't read its saved cards for this folder (see hub.log)".
-- **Ownership:** each card records the session that posted it (or adopted
+- **MCP ownership:** each ordinary card records the session that posted it (or adopted
   it). An answer is pushed only to that session, so it never lands in a
   conversation that didn't ask. If the owner is gone, the card is an orphan:
   its answer waits, and a session adopts it when it replies on the card (or
@@ -612,22 +612,45 @@ Two kinds of process:
 
 ### 8.1 OMP decisions
 
-The OMP entry point uses the local hub socket directly.
-The browser and the terminal submit a choice to the same card.
-The first valid choice wins. A text reply without a choice is a clarification.
-Only the operator can submit a choice through the inbox.
-The model can post, clarify or withdraw a question. It cannot submit an answer through the question tools.
+The OMP entry point negotiates decision channel 1 on the local socket.
+The MCP protocol stays at version 2 so existing clients can share the hub.
+An OMP client must supply its session and branch marker, not just the visible owner ID.
+An incompatible client cannot use MCP calls as a fallback for a bound question.
+
+The hub assigns each form a card ID. Two sessions can use the same local question ID.
+The first post in the active thread identifies the revision.
+To replace an open form, supply that revision. The hub keeps the old thread with its original form.
+The `post`, `clarify`, `reply`, `submit`, `withdraw` and `receipt` commands do not use rendered Markdown.
+The question tools can post, reply or withdraw. They cannot submit an answer.
+
+The browser submits a group of fields to `POST /api/p/:key/items/:id/submissions`.
+Send `revision`, `clientId`, `answers` and an optional `note`.
+Each answer identifies its field with `fieldId`.
+The value is one option ID, an array of IDs, text or a number.
+Use `other` for a custom choice, `note` for a field note and `optionNotes` for notes keyed by option ID.
+The hub checks the entire group before it saves any answer.
+The first valid submission wins. The same submission with the same client ID returns the original result.
+Use the existing `messages` route with text, revision and client ID for clarification.
+A single-choice card also accepts the existing browser choice payload.
+The OMP tool and terminal currently present single choices only.
 
 An OMP route binds a session ID to a marker in its active branch.
 Another session in the same project cannot adopt these cards.
 Tree navigation starts a new route to prevent a late answer from reaching a different branch.
 The extension restores the current marker when a session resumes.
 
+The hub saves each change to a bound card before it notifies the browser or the session.
+If the write fails, the hub rejects the change.
+Files with structured forms use disk schema 2 so older hubs refuse to rewrite them.
+The hub also reads schema 1 files. Projects with no structured forms retain schema 1.
+An unconfirmed answer is not eligible for automatic cleanup.
+
 The hub marks a delivery attempt before it sends the event.
 The extension sends a decision to a busy OMP session at a step boundary or requests a new turn when idle.
 It checks the original branch for the custom message with the matching event ID.
 This receipt confirms a session entry, not that the model acted on the decision.
 If the receipt does not arrive, the hub does not automatically repeat the event.
+On reconnect, the extension checks the card ID and event ID in the original branch before it confirms an earlier attempt.
 
 ## 9. Quality
 

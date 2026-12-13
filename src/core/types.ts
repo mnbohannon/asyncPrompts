@@ -3,6 +3,7 @@
  * See docs/ARCHITECTURE.md §4 for the model and its invariants.
  */
 import type { ActivityState } from './activity.js';
+import type { Form, Submission } from './decisions.js';
 
 export const ITEM_KINDS = [
   'question',
@@ -50,7 +51,11 @@ export type MessageEvent =
   /** Human: asked Claude to summarize the card's conversation. */
   | 'summarize_request'
   /** Agent: the summary, covering every message up to the request. */
-  | 'summary';
+  | 'summary'
+  /** Human: the typed submission of a form card. It closes the card. */
+  | 'submission'
+  /** Agent: the agent withdrew a bound card. It is not an answer. */
+  | 'withdraw';
 
 /** What happens to the messages a summary covers: the page's setting, sent with each request. */
 export const SUMMARY_MODES = ['fold', 'delete', 'keep_last'] as const;
@@ -131,6 +136,8 @@ export interface Message {
   summaryMode?: SummaryMode | undefined;
   /** Summaries only: the seq of the request it answers; it covers every message up to it. */
   throughSeq?: number | undefined;
+  /** Human messages on a form card: the explicit, typed submission. */
+  submission?: Submission | undefined;
 }
 
 /**
@@ -151,7 +158,23 @@ export interface Work {
 export type Resolution =
   | { state: 'open' }
   | { state: 'proposed'; by: Author; summary?: string | undefined; at: number }
-  | { state: 'resolved'; summary?: string | undefined; at: number };
+  | {
+      state: 'resolved';
+      summary?: string | undefined;
+      at: number;
+      /** How a bound card closed: the human submitted, or the agent withdrew. Absent on older cards. */
+      outcome?: 'submitted' | 'withdrawn' | undefined;
+    };
+
+/** A superseded revision of a form card, kept with its discussion. */
+export interface ArchivedRevision {
+  /** The revision id: the id of that revision's post (its thread[0]). */
+  revision: string;
+  form: Form;
+  /** When the agent replaced it, epoch ms. */
+  replacedAt: number;
+  thread: Message[];
+}
 
 export interface Item {
   id: string;
@@ -190,6 +213,13 @@ export interface Item {
   updatedAt: number;
   /** Bumped on every change; clients keep the highest version they have seen. */
   version: number;
+  /**
+   * A typed decision form (a bound card). Its revision is thread[0].id.
+   * Immutable per revision: the agent revises it with SessionStore.postForm.
+   */
+  form?: Form | undefined;
+  /** Earlier revisions of `form`, oldest first, each with the thread it had. */
+  revisions?: ArchivedRevision[] | undefined;
 }
 
 /** What the hub writes to disk. `schema` is migrated forward, never dropped. */

@@ -53,7 +53,7 @@ export interface Host {
       ctx: Context,
     ): Promise<{
       content: { type: 'text'; text: string }[];
-      details: { id: string; blockedWork?: string };
+      details: { id: string; revision?: string; blockedWork?: string };
     }>;
   }): void;
   registerCommand(

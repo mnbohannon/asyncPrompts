@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { loadConfig } from '../config.js';
 import { LIMITS, optionSchema, slugSchema } from '../core/schema.js';
 import { HubClient } from '../hub/client.js';
+import { DECISION_VERSION } from '../hub/decision-channel.js';
 import { BUILD, PROTOCOL_VERSION } from '../hub/protocol.js';
 import { ensureHub } from '../hub/spawn.js';
 import { branchId, Delivery, startBranch } from './delivery.js';
@@ -16,8 +17,8 @@ const question = z.strictObject({
   recommendation: z.string().max(LIMITS.recommendation).optional(),
 });
 const action = z
-  .strictObject({ id: slugSchema, reply: z.string().trim().min(1) })
-  .or(z.strictObject({ id: slugSchema, withdraw: z.literal(true) }));
+  .strictObject({ id: slugSchema, revision: slugSchema, reply: z.string().trim().min(1) })
+  .or(z.strictObject({ id: slugSchema, revision: slugSchema, withdraw: z.literal(true) }));
 const policy = `Use ask_async instead of a blocking question for independent choices. Name exactly what depends on each answer.
 Continue all useful authorized independent work. Stop only when it runs out. Do not poll or ask twice.
 Only an asyncPrompts decision answers the question. Reply to clarifications with question_update.
@@ -40,15 +41,17 @@ async function open(ctx: Context, delivery: Delivery, life: AbortSignal, disconn
     life.removeEventListener('abort', close);
     disconnected();
   });
-  client.onPush(async (content) => {
+  client.onEvent(async (event) => {
     life.throwIfAborted();
-    await delivery.accept(content);
+    await delivery.accept(event);
   });
   const timer = setTimeout(close, 10_000);
   try {
     life.throwIfAborted();
     await client.hello({
       harness: 'omp',
+      decisions: DECISION_VERSION,
+      route: delivery.route,
       protocol: PROTOCOL_VERSION,
       ...(BUILD !== undefined && { build: BUILD }),
       sessionId: delivery.owner,
@@ -60,6 +63,7 @@ async function open(ctx: Context, delivery: Delivery, life: AbortSignal, disconn
       sessionName: config.sessionName,
       allowOpen: config.openBrowser,
     });
+    await delivery.reconcile(client, deadline(life));
     return client;
   } catch (error) {
     close();
@@ -69,19 +73,8 @@ async function open(ctx: Context, delivery: Delivery, life: AbortSignal, disconn
   }
 }
 
-async function call(
-  ctx: Context,
-  client: HubClient,
-  name: 'ask' | 'reply' | 'ui_link',
-  args: object,
-  signal?: AbortSignal,
-) {
-  const result = await client.call(name, args, [ctx.cwd], deadline(signal));
-  if (result.isError) {
-    const first = result.content[0];
-    throw new Error(first?.type === 'text' ? first.text : 'asyncPrompts request failed');
-  }
-  const link = result.structuredContent?.link;
+async function showInbox(ctx: Context, client: HubClient, force: boolean) {
+  const link = await client.inbox(force, deadline());
   if (typeof link === 'string') ctx.ui.notify(link, 'info');
 }
 
@@ -95,13 +88,17 @@ async function terminal(ctx: Context, client: HubClient, delivery: Delivery) {
   if (!item) return;
   const revision = item.thread[0]?.id;
   const options = item.options;
-  if (!revision || !options) return;
+  if (!revision) throw new Error('This question has no revision.');
   const uncertain = item.thread.some((m) => m.delivery === 'pushed');
   if (uncertain || item.resolution.state === 'resolved') {
     ctx.ui.notify(
       `Check the conversation for ${item.id} before you act. Delivery is unconfirmed.`,
       'warning',
     );
+    return;
+  }
+  if (!options || item.kind !== 'single_choice' || (item.form && item.form.fields.length !== 1)) {
+    ctx.ui.notify('This form needs a client with support for all its fields.', 'warning');
     return;
   }
   const labels = options.map(
@@ -121,7 +118,19 @@ async function terminal(ctx: Context, client: HubClient, delivery: Delivery) {
   if (note === undefined || !(await ctx.ui.confirm('Submit answer?', [choice, note].join('\n'))))
     return;
   if (!delivery.current()) throw new Error('This question belongs to a different branch.');
-  await client.answer(item.id, revision, option.id, note, randomUUID(), deadline());
+  await client.decision(
+    {
+      kind: 'submit',
+      itemId: item.id,
+      submission: {
+        revision,
+        clientId: randomUUID(),
+        answers: [{ fieldId: item.form?.fields[0]?.id ?? 'choice', value: option.id }],
+        ...(note && { note }),
+      },
+    },
+    deadline(),
+  );
 }
 
 export default function asyncPrompts(host: Host) {
@@ -188,26 +197,40 @@ export default function asyncPrompts(host: Host) {
       options: [{ id: 'string', label: 'string', 'description?': 'string' }, '[]'],
     }),
     async execute(_, input, signal, _update, ctx) {
-      const { blockedWork, ...fields } = question.parse(input);
-      const id = randomUUID();
-      const item = {
-        ...fields,
-        id,
-        kind: 'single_choice',
-        impact: blockedWork,
-        allow_other: false,
-        priority: 'P2',
-        priority_reason: 'Only the named work needs this decision.',
-      };
-      await call(ctx, await connect(ctx), 'ask', { items: [item] }, signal);
+      const { options, ...questionData } = question.parse(input);
+      const client = await connect(ctx);
+      const { id, revision } = await client.decision(
+        {
+          kind: 'post',
+          form: {
+            ...questionData,
+            id: randomUUID(),
+            fields: [
+              {
+                id: 'choice',
+                kind: 'single_choice',
+                label: questionData.title,
+                required: true,
+                options,
+              },
+            ],
+          },
+        },
+        deadline(signal),
+      );
+      try {
+        await showInbox(ctx, client, false);
+      } catch {
+        ctx.ui.notify('Question saved. Use /questions to reconnect to the inbox.', 'warning');
+      }
       return {
         content: [
           {
             type: 'text',
-            text: `Pending ${id}. No decision yet. Continue independent work. The user can open /questions.`,
+            text: `Pending ${id}, revision ${revision}. No decision yet. Continue independent work. The user can open /questions.`,
           },
         ],
-        details: { id, blockedWork },
+        details: { id, revision, blockedWork: questionData.blockedWork },
       };
     },
   });
@@ -217,13 +240,23 @@ export default function asyncPrompts(host: Host) {
     approval: 'write',
     loadMode: 'essential',
     description:
-      'Reply to a clarification on an asyncPrompts question by id, or withdraw an obsolete question. Neither action is a decision.',
-    parameters: host.arktype({ id: 'string', 'reply?': 'string', 'withdraw?': 'boolean' }),
+      'Reply to a clarification or withdraw an obsolete question. Use its id and revision. Neither action is a decision.',
+    parameters: host.arktype({
+      id: 'string',
+      revision: 'string',
+      'reply?': 'string',
+      'withdraw?': 'boolean',
+    }),
     async execute(_, input, signal, _update, ctx) {
       const update = action.parse(input);
       const client = await connect(ctx);
-      if ('withdraw' in update) await client.withdraw(update.id, deadline(signal));
-      else await call(ctx, client, 'reply', { item_id: update.id, text: update.reply }, signal);
+      const target = { itemId: update.id, revision: update.revision };
+      await client.decision(
+        'withdraw' in update
+          ? { kind: 'withdraw', ...target }
+          : { kind: 'reply', ...target, text: update.reply },
+        deadline(signal),
+      );
       return {
         content: [{ type: 'text', text: 'Question updated. No decision submitted.' }],
         details: { id: update.id },
@@ -236,7 +269,7 @@ export default function asyncPrompts(host: Host) {
       const opening = connect(ctx);
       const client = await opening;
       if (!active || active.client !== opening) throw new Error('The OMP session changed.');
-      if (args.trim() === 'web') await call(ctx, client, 'ui_link', {});
+      if (args.trim() === 'web') await showInbox(ctx, client, true);
       else await terminal(ctx, client, active.delivery);
     },
   });

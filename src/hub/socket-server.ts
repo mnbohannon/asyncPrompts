@@ -5,8 +5,12 @@
 import { chmod, lstat, unlink } from 'node:fs/promises';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
+import { describeIssues } from '../core/decisions.js';
+import { DomainError } from '../core/errors.js';
 import { log } from '../log.js';
 import type { ToolName } from '../mcp/tools.js';
+import { DECISION_VERSION, type DecisionEvent } from './decision-channel.js';
 import { AttachAbandoned, type Hub, UNREADABLE_MESSAGE } from './hub.js';
 import {
   BUILD,
@@ -106,6 +110,7 @@ async function removeStaleSocket(sockPath: string): Promise<void> {
 }
 
 interface PendingPush {
+  eventId: string | undefined;
   resolve: () => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -152,6 +157,7 @@ class Connection {
   }
 
   #onLine(line: string): void {
+    if (this.#closed || this.socket.destroyed) return;
     const message = parseThinMessage(line);
     if (!message) {
       this.#drop('sent an invalid message');
@@ -165,15 +171,15 @@ class Connection {
         this.#call(message);
         break;
       case 'questions':
-      case 'answer':
-      case 'withdraw':
+      case 'decision':
+      case 'inbox':
         this.#decision(message);
         break;
       case 'cancel':
         this.#calls.get(message.id)?.abort();
         break;
       case 'pushed':
-        this.#pushed(message.pushId, message.ok);
+        this.#pushed(message.pushId, message.ok, message.eventId);
         break;
       case 'activity':
         this.#hub.activity(
@@ -234,6 +240,10 @@ class Connection {
       this.#failProtocol(id, 'malformed hello');
       return;
     }
+    if (hello.data.harness === 'omp' && hello.data.decisions !== DECISION_VERSION) {
+      this.#failProtocol(id, 'This OMP client needs a compatible decision channel.');
+      return;
+    }
     this.#attaching = true;
     try {
       const attached = await this.#hub.attach(hello.data, this.#sessionTransport);
@@ -243,7 +253,12 @@ class Connection {
         return;
       }
       this.#sessionId = attached.sessionId;
-      this.#reply(id, hello.data.harness === 'omp' ? { ...attached, harness: 'omp' } : attached);
+      this.#reply(
+        id,
+        hello.data.harness === 'omp'
+          ? { ...attached, harness: 'omp', decisions: DECISION_VERSION }
+          : attached,
+      );
     } catch (error) {
       // Gone before it attached: nobody to answer, nothing to log.
       if (!(error instanceof AttachAbandoned)) this.#internal(id, 'attach failed', error);
@@ -275,7 +290,7 @@ class Connection {
       .finally(() => this.#calls.delete(id));
   }
 
-  #decision(message: Extract<ThinMessage, { t: 'questions' | 'answer' | 'withdraw' }>): void {
+  #decision(message: Extract<ThinMessage, { t: 'questions' | 'decision' | 'inbox' }>): void {
     const sessionId = this.#sessionId;
     if (sessionId === undefined) {
       this.#fail(message.id, 'protocol', 'request before hello');
@@ -286,24 +301,21 @@ class Connection {
         case 'questions':
           this.#reply(message.id, this.#hub.questions(sessionId));
           break;
-        case 'answer':
-          this.#hub.answer(
-            sessionId,
-            message.itemId,
-            message.revision,
-            message.choice,
-            message.note,
-            message.clientId,
-          );
-          this.#reply(message.id, null);
+        case 'decision':
+          this.#reply(message.id, this.#hub.decision(sessionId, message.command));
           break;
-        case 'withdraw':
-          this.#hub.withdraw(sessionId, message.itemId);
-          this.#reply(message.id, null);
+        case 'inbox':
+          this.#hub.openInbox(sessionId, message.force).then(
+            (result) => this.#reply(message.id, result),
+            (error: unknown) => this.#internal(message.id, 'open inbox failed', error),
+          );
           break;
       }
     } catch (error) {
-      this.#internal(message.id, `${message.t} failed`, error);
+      if (error instanceof DomainError) this.#fail(message.id, error.code, error.message);
+      else if (error instanceof z.ZodError)
+        this.#fail(message.id, 'invalid', clip(describeIssues(error), 300));
+      else this.#internal(message.id, `${message.t} failed`, error);
     }
   }
 
@@ -318,34 +330,41 @@ class Connection {
     this.#reply(id, result);
   }
 
-  #pushed(pushId: number, ok: boolean): void {
+  #pushed(pushId: number, ok: boolean, eventId: string | undefined): void {
     const pending = this.#pushes.get(pushId);
     if (!pending) return; // timed out already
     this.#pushes.delete(pushId);
     clearTimeout(pending.timer);
-    if (ok) pending.resolve();
+    if (ok && pending.eventId === eventId) pending.resolve();
     else pending.reject(new Error('the thin server could not deliver the push'));
   }
 
   /** Pushes to this connection; each resolves only once the thin side confirms delivery. */
   #transport(): SessionTransport {
+    const send = (
+      data:
+        | { t: 'push'; content: string; meta: Record<string, string> }
+        | { t: 'event'; event: DecisionEvent },
+    ) =>
+      new Promise<void>((resolve, reject) => {
+        if (this.#closed) return reject(new Error('the session disconnected'));
+        const pushId = this.#nextPushId++;
+        const timer = setTimeout(() => {
+          this.#pushes.delete(pushId);
+          reject(new Error(`push not confirmed within ${this.#pushTimeoutMs} ms`));
+        }, this.#pushTimeoutMs);
+        timer.unref?.();
+        const eventId = data.t === 'event' ? data.event.eventId : undefined;
+        this.#pushes.set(pushId, { resolve, reject, timer, eventId });
+        if (!this.#send({ ...data, pushId })) {
+          this.#pushes.delete(pushId);
+          clearTimeout(timer);
+          reject(new Error('the push is too large to send'));
+        }
+      });
     return {
-      push: (content, meta) =>
-        new Promise<void>((resolve, reject) => {
-          if (this.#closed) return reject(new Error('the session disconnected'));
-          const pushId = this.#nextPushId++;
-          const timer = setTimeout(() => {
-            this.#pushes.delete(pushId);
-            reject(new Error(`push not confirmed within ${this.#pushTimeoutMs} ms`));
-          }, this.#pushTimeoutMs);
-          timer.unref?.();
-          this.#pushes.set(pushId, { resolve, reject, timer });
-          if (!this.#send({ t: 'push', pushId, content, meta })) {
-            this.#pushes.delete(pushId);
-            clearTimeout(timer);
-            reject(new Error('the push is too large to send'));
-          }
-        }),
+      push: (content, meta) => send({ t: 'push', content, meta }),
+      pushEvent: (event) => send({ t: 'event', event }),
       // The same session attached on another connection: this one is done.
       close: () => this.socket.destroy(),
       closed: () => this.#closed || this.socket.destroyed,

@@ -159,11 +159,11 @@ describe('ProjectFiles', () => {
     expect(readFileSync(file).equals(before)).toBe(true);
   });
 
-  it('schema 2 is refused with error and the file untouched', () => {
+  it('refuses an unknown schema and leaves the file untouched', () => {
     const files = new ProjectFiles(home, 'abc');
     files.ensureDirs();
     const file = join(home, 'projects', 'abc', 'state.json');
-    writeFileSync(file, JSON.stringify({ ...project(), schema: 2 }));
+    writeFileSync(file, JSON.stringify({ ...project(), schema: 999 }));
     const before = readFileSync(file);
     const r = new ProjectFiles(home, 'abc').load();
     expect(r.state).toBeUndefined();

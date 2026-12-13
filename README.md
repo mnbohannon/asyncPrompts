@@ -34,6 +34,11 @@ Only a submitted choice counts as a decision.
 Text without a choice asks for more information.
 The inbox does not replace permission prompts.
 
+Use the hub and OMP extension from the same build.
+The hub can read older cards. Older builds cannot read a project after it saves a structured form.
+Use the same OMP session and branch to recover an answer.
+Another session in the same folder cannot take it over.
+
 The browser and terminal use the same local hub.
 If the hub disconnects, use `/questions` to reconnect.
 If the session did not confirm receipt, check the original conversation before you act.
