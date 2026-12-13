@@ -28,7 +28,7 @@ export const LIMITS = {
   threadMessages: 500,
 } as const;
 
-/** Item/option ids: short slugs. Kept identifier-friendly for channel meta values and URLs. */
+/** Item and field ids: short slugs. Kept identifier-friendly for channel meta values and URLs. */
 export const slugSchema = z
   .string()
   .regex(
@@ -37,8 +37,20 @@ export const slugSchema = z
   )
   .max(LIMITS.idLength);
 
+/**
+ * Option ids: slugs that can also contain ".", so that ids such as "apache-2.0" or "3.11"
+ * stay valid. Option ids do not go into channel meta or URLs.
+ */
+export const optionIdSchema = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9._-]*$/,
+    'Use letters, digits, ".", "-" or "_", starting with a letter or digit.',
+  )
+  .max(LIMITS.idLength);
+
 export const optionSchema = z.object({
-  id: slugSchema,
+  id: optionIdSchema,
   label: z.string().trim().min(1).max(LIMITS.optionLabel),
   description: z.string().max(LIMITS.optionDescription).optional(),
 });
@@ -173,7 +185,7 @@ export type AgentReplyInput = z.infer<typeof agentReplySchema>;
 export const humanReplySchema = z
   .object({
     text: z.string().trim().max(LIMITS.text).optional(),
-    choices: z.array(slugSchema).max(LIMITS.maxOptions).optional(),
+    choices: z.array(optionIdSchema).max(LIMITS.maxOptions).optional(),
     other: z
       .string()
       .trim()

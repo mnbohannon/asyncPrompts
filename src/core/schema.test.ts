@@ -39,6 +39,16 @@ describe('schemas', () => {
     expect(r.success).toBe(true);
   });
 
+  it('accepts option ids that contain a dot, in a card and in a reply', () => {
+    const options = [
+      { id: 'apache-2.0', label: 'Apache-2.0' },
+      { id: '3.11', label: 'Python 3.11' },
+    ];
+    const card = { id: 'license', kind: 'single_choice', title: 'T', options };
+    expect(newItemSchema.safeParse(card).success).toBe(true);
+    expect(humanReplySchema.safeParse({ choices: ['3.11'] }).success).toBe(true);
+  });
+
   it('newItemsSchema rejects duplicate ids in a batch', () => {
     const q = { id: 'x', kind: 'question', title: 'T' };
     expect(newItemsSchema.safeParse([q, q]).success).toBe(false);

@@ -234,6 +234,29 @@ it('refuses a choice without options and a free text question with choices', asy
   expect(hub.project(projectKey(home))).toBeUndefined();
 });
 
+it('posts option ids that contain a dot and delivers the chosen id', async () => {
+  const { id, revision } = (
+    await agent.run('ask_async', {
+      ...question,
+      title: 'Which license?',
+      options: [
+        { id: 'mit', label: 'MIT' },
+        { id: 'apache-2.0', label: 'Apache-2.0' },
+      ],
+    })
+  ).details;
+  const store = hub.project(projectKey(home))!.store;
+  store.humanReply(id, { revision, clientId: 'browser', choices: ['apache-2.0'] });
+  await vi.waitFor(() =>
+    expect(agent.sendMessage.mock.calls[0]?.[0].details).toMatchObject({
+      kind: 'decision',
+      id,
+      choice: { id: 'apache-2.0', label: 'Apache-2.0' },
+      submission: { answers: [{ fieldId: 'choice', value: 'apache-2.0' }] },
+    }),
+  );
+});
+
 it('keeps a clarification open and treats withdrawal as no decision', async () => {
   const { id, store, revision } = await post();
   agent.ctx.isIdle = () => false;

@@ -167,7 +167,7 @@ export default function asyncPrompts(host: Host) {
     approval: 'write',
     loadMode: 'essential',
     description:
-      'Post one non-blocking decision. Use single_choice (default) or multi_choice with 2 to 20 options and consequences. Set allowOther for a custom choice. Use question without options for free text. Name blockedWork and any independentWork. Returns a pending ID, not an answer.',
+      "Post one non-blocking decision. Use single_choice (default) or multi_choice with 2 to 20 options and consequences. Option ids use letters, digits, '.', '-' or '_'. Set allowOther for a custom choice. Use question without options for free text. Name blockedWork and any independentWork. Returns a pending ID, not an answer.",
     parameters: host.arktype({
       title: 'string',
       background: 'string',
