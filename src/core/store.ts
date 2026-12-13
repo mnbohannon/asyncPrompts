@@ -355,10 +355,11 @@ export class SessionStore {
   #setForm(item: Item, form: Form): void {
     item.form = clone(form);
     const field = form.fields.length === 1 ? form.fields[0] : undefined;
-    const single = field?.kind === 'single_choice';
-    item.kind = single ? 'single_choice' : 'question';
-    item.options = single ? field.options : undefined;
-    item.allowOther = single ? field.allowOther : undefined;
+    const kind = field?.kind;
+    const choices = kind === 'single_choice' || kind === 'multi_choice';
+    item.kind = choices ? kind : 'question';
+    item.options = choices ? field?.options : undefined;
+    item.allowOther = choices ? field?.allowOther : undefined;
     item.title = form.title;
     item.background = form.background;
     item.impact = form.blockedWork;
@@ -521,9 +522,10 @@ export class SessionStore {
       }
       // A choice from the existing browser composer is an explicit submission, not a comment.
       const field = item.form?.fields[0];
-      if (field && item.kind === 'single_choice' && (input.choices?.length || input.other)) {
-        if (input.verdict || (input.choices?.length ?? 0) > 1) {
-          throw new DomainError('invalid', 'Choose one option.');
+      if (field && item.kind !== 'question' && (input.choices?.length || input.other)) {
+        const multi = item.kind === 'multi_choice';
+        if (input.verdict || (!multi && (input.choices?.length ?? 0) > 1)) {
+          throw new DomainError('invalid', 'Submit only the permitted choices.');
         }
         if (input.optionsVersion !== undefined && input.optionsVersion !== item.optionsVersion) {
           throw new DomainError('conflict', 'Review the current options before you answer.');
@@ -531,7 +533,13 @@ export class SessionStore {
         return this.submit(itemId, {
           revision,
           clientId,
-          answers: [{ fieldId: field.id, value: input.choices?.[0], other: input.other }],
+          answers: [
+            {
+              fieldId: field.id,
+              value: multi ? input.choices : input.choices?.[0],
+              other: input.other,
+            },
+          ],
           note: input.text,
         });
       }
@@ -938,7 +946,9 @@ export class SessionStore {
   }
 
   updateSession(
-    patch: Partial<Pick<SessionInfo, 'delivery' | 'name' | 'listening' | 'activity' | 'ended'>>,
+    patch: Partial<
+      Pick<SessionInfo, 'delivery' | 'name' | 'listening' | 'activity' | 'ended' | 'omp'>
+    >,
   ): void {
     const next = { ...this.#session, ...patch };
     const same =
@@ -946,6 +956,7 @@ export class SessionStore {
       next.name === this.#session.name &&
       next.listening === this.#session.listening &&
       next.activity === this.#session.activity &&
+      next.omp === this.#session.omp &&
       next.ended === this.#session.ended;
     if (same) return;
     this.#session = next;

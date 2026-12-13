@@ -65,7 +65,10 @@ const jumpTo = (id: string) => document.getElementById(id)?.scrollIntoView({ blo
 
 export interface HeaderProps {
   /** Absent until the first snapshot arrives. */
-  session: Pick<SessionInfo, 'name' | 'path' | 'delivery' | 'listening' | 'activity'> | null;
+  session: Pick<
+    SessionInfo,
+    'name' | 'path' | 'delivery' | 'listening' | 'activity' | 'omp'
+  > | null;
   needs: number;
   working: number;
   resolved: number;
@@ -98,7 +101,20 @@ export function Header({
   const [newCards, setNewCards] = useNewCards();
   const notifications = useNotifications();
   const tipId = useId();
-  const state = session && REACH[reachOf(session)];
+  const state =
+    session?.omp === 'only'
+      ? {
+          label: 'OMP connected',
+          tip: 'Check each card for its delivery receipt.',
+          mode: 'channel_live',
+        }
+      : session?.omp === 'mixed'
+        ? {
+            label: 'OMP and Claude',
+            tip: 'OMP receives its own decisions. The message bar goes to Claude.',
+            mode: 'channel_live',
+          }
+        : session && REACH[reachOf(session)];
 
   return (
     <header className="topbar">
@@ -107,10 +123,7 @@ export function Header({
           asyncPrompts
         </button>
         {session && (
-          <span
-            className="session"
-            title={`The folder Claude is working in: ${session.path ?? session.name}`}
-          >
+          <span className="session" title={`Project folder: ${session.path ?? session.name}`}>
             <FolderIcon />
             <span>{session.path ?? session.name}</span>
           </span>
@@ -175,13 +188,15 @@ export function Header({
             type="button"
             className="icon-btn"
             aria-pressed={notifications.enabled}
-            aria-label="Notify me when Claude replies"
+            aria-label={
+              session?.omp ? 'Notify me when the agent replies' : 'Notify me when Claude replies'
+            }
             title={
               notifications.blocked
                 ? 'Notifications are blocked for this page in your browser settings'
                 : notifications.enabled
                   ? 'Desktop notifications are on. Click to turn them off.'
-                  : 'Notify me when Claude replies while this tab is in the background'
+                  : 'Notify me when the agent replies while this tab is in the background'
             }
             onClick={() => void notifications.toggle()}
           >

@@ -36,10 +36,15 @@ export function Shell({ token, initialProject }: { token: string; initialProject
   useEffect(() => {
     const onNotice = (n: Notice) => {
       if (n.project === selectedRef.current || !document.hidden) return;
-      notify(noticeTitle(n.what, n.projectName), n.title, `${n.project}:${n.itemId}`, () => {
-        selectProject(n.project, 'push');
-        openCardInAddress(n.itemId);
-      });
+      notify(
+        noticeTitle(n.what, n.projectName, n.agent),
+        n.title,
+        `${n.project}:${n.itemId}`,
+        () => {
+          selectProject(n.project, 'push');
+          openCardInAddress(n.itemId);
+        },
+      );
     };
     return connect(store, client.eventsUrl(selected), client.probe, {
       onProjects: projectsStore.setProjects,

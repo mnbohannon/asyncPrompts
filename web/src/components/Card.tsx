@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { ItemView } from '../api/types';
+import { agentName, type ItemView, isOmp } from '../api/types';
 import { type Action, useAction } from '../hooks/useAction';
 import { type DraftHandle, useDraft } from '../hooks/useDraft';
 import { KeptContext, useKept } from '../hooks/useKept';
@@ -645,6 +645,14 @@ function waitStatus(
   const held = unseen && reach === 'busy' && last?.delivery === 'pending';
   const nudge = unseen && !held && (mayNeedNudge(reach) || reach === 'busy');
   const work = currentWork(item);
+  if (isOmp(item) && item.status === 'awaiting_agent') {
+    const label = gone
+      ? 'Waiting for the original OMP session'
+      : undelivered
+        ? 'Waiting for an OMP receipt'
+        : 'Waiting for OMP to reply';
+    return { label, held: false, nudge: false, gone, work };
+  }
   let label: string;
   if (item.status === 'awaiting_human')
     label = proposedBy === 'agent' ? 'Claude thinks this is resolved' : 'Needs you';
@@ -739,7 +747,7 @@ function FoldedRow({
             goes to the background; screen readers still hear it. */}
         {fresh || label !== 'Needs you' ? (
           <span className="folded__state" data-fresh={fresh || undefined}>
-            {fresh && <span className="folded__new">New from Claude · </span>}
+            {fresh && <span className="folded__new">New from {agentName(item)} · </span>}
             {label}
           </span>
         ) : (
@@ -788,10 +796,14 @@ function NeedsBody({
         <PriorityControl item={item} />
         <span className="card__meta">
           {item.group && <span className="card__group">{item.group}</span>}
-          <span>Asked {clock(item.createdAt)}</span>
-          {proposedBy !== 'agent' && <MarkResolved action={action} onClick={markResolved} />}
+          <span>
+            {isOmp(item) ? 'OMP · ' : ''}Asked {clock(item.createdAt)}
+          </span>
+          {!isOmp(item) && proposedBy !== 'agent' && (
+            <MarkResolved action={action} onClick={markResolved} />
+          )}
           <CopyButton label="Copy conversation" text={() => conversationText(item)} />
-          <SummarizeButton item={item} />
+          {!isOmp(item) && <SummarizeButton item={item} />}
           <PinButton item={item} />
           <ViewButtons
             full={full}
@@ -864,13 +876,17 @@ function WorkingBody({
   const send = async () => {
     const text = (draft.value.text ?? '').trim();
     if (!text) return;
-    await action.run((clientId) => client.reply(item.id, { text }, clientId), {
-      key: JSON.stringify({ text }),
-      onSuccess: () => {
-        draft.clear();
-        setAdding(false);
+    await action.run(
+      (clientId) => client.reply(item.id, { text, revision: item.thread[0]?.id }, clientId),
+      {
+        key: JSON.stringify({ text }),
+        onSuccess: () => {
+          if (isOmp(item)) draft.clearSentText();
+          else draft.clear();
+          setAdding(false);
+        },
       },
-    });
+    );
   };
 
   return (
@@ -880,9 +896,11 @@ function WorkingBody({
         <PriorityControl item={item} />
         <span className="card__meta">
           {item.group && <span className="card__group">{item.group}</span>}
-          <span>Asked {clock(item.createdAt)}</span>
+          <span>
+            {isOmp(item) ? 'OMP · ' : ''}Asked {clock(item.createdAt)}
+          </span>
           <CopyButton label="Copy conversation" text={() => conversationText(item)} />
-          <SummarizeButton item={item} />
+          {!isOmp(item) && <SummarizeButton item={item} />}
           <PinButton item={item} />
           <ViewButtons
             full={full}
@@ -924,7 +942,9 @@ function WorkingBody({
                 Add a message
               </button>
             )}
-            {proposedBy !== 'human' && <MarkResolved action={action} onClick={markResolved} />}
+            {!isOmp(item) && proposedBy !== 'human' && (
+              <MarkResolved action={action} onClick={markResolved} />
+            )}
           </span>
         </div>
         {nudge && <p className="working__hint">{NUDGE}</p>}
@@ -948,12 +968,14 @@ function WorkingBody({
           {adding && (
             <motion.div key="followup" className="followup" {...COLLAPSE}>
               <FollowUp
+                agent={agentName(item)}
                 draft={draft}
                 action={action}
                 focusCarry={focusCarry}
                 onSend={() => void send()}
                 onCancel={() => {
-                  draft.clear();
+                  if (isOmp(item)) draft.update({ text: '' });
+                  else draft.clear();
                   setAdding(false);
                 }}
               />
@@ -1192,7 +1214,7 @@ function Summary({ item }: { item: ItemView }) {
         <dl className="card__lines">
           {item.recommendation && (
             <div>
-              <dt>Claude suggests</dt>
+              <dt>{agentName(item)} suggests</dt>
               <dd>
                 <Inline source={item.recommendation} />
               </dd>
@@ -1276,12 +1298,14 @@ function More({ item }: { item: ItemView }) {
 
 /** A plain text reply while Claude is still working on the last one. */
 function FollowUp({
+  agent,
   draft,
   action,
   focusCarry,
   onSend,
   onCancel,
 }: {
+  agent: string;
   draft: DraftHandle;
   action: Action;
   focusCarry: FocusCarry;
@@ -1299,7 +1323,7 @@ function FollowUp({
           rows={1}
           value={draft.value.text ?? ''}
           placeholder="Add to what you sent"
-          aria-label="Message for Claude"
+          aria-label={`Message for ${agent}`}
           onChange={(e) => draft.update({ text: e.target.value })}
         />
       </div>
@@ -1338,6 +1362,15 @@ export function ResolvedRow({ item, epoch }: { item: ItemView; epoch: string }) 
   const resolution = item.resolution;
   const summary = resolution.state === 'resolved' ? resolution.summary : undefined;
   const at = resolution.state === 'resolved' ? resolution.at : item.updatedAt;
+  const last = item.thread.at(-1);
+  const status =
+    resolution.state === 'resolved' && resolution.outcome === 'withdrawn'
+      ? 'Withdrawn by OMP'
+      : last?.delivery === 'delivered'
+        ? 'Recorded by OMP'
+        : last?.delivery === 'pushed'
+          ? 'Saved. OMP receipt unconfirmed'
+          : 'Saved. Waiting for OMP';
 
   return (
     <motion.article
@@ -1360,24 +1393,32 @@ export function ResolvedRow({ item, epoch }: { item: ItemView; epoch: string }) 
           </span>
           <div className="resolved__text">
             <ShownTitle item={item} id={titleId} />
-            {summary ? <Inline as="p" source={summary} /> : <p>Resolved</p>}
+            {isOmp(item) ? (
+              <p>{status}</p>
+            ) : summary ? (
+              <Inline as="p" source={summary} />
+            ) : (
+              <p>Resolved</p>
+            )}
           </div>
           {/* Settled: no "P–" placeholder here. */}
           <PriorityTag item={item} empty={false} />
           <span className="resolved__when">{clock(at)}</span>
-          <button
-            type="button"
-            className="btn btn--quiet btn--sm"
-            disabled={action.busy}
-            onClick={() =>
-              void action.run(
-                (clientId) => client.resolve(item.id, 'reopen', undefined, clientId),
-                { key: 'reopen' },
-              )
-            }
-          >
-            Reopen
-          </button>
+          {!isOmp(item) && (
+            <button
+              type="button"
+              className="btn btn--quiet btn--sm"
+              disabled={action.busy}
+              onClick={() =>
+                void action.run(
+                  (clientId) => client.resolve(item.id, 'reopen', undefined, clientId),
+                  { key: 'reopen' },
+                )
+              }
+            >
+              Reopen
+            </button>
+          )}
         </div>
         <ActionAlert action={action} />
       </motion.div>

@@ -134,6 +134,106 @@ it('returns before a decision, rejects model answers and accepts an explicit ter
   );
 });
 
+it('keeps a terminal discussion separate from a subsequent free-text answer', async () => {
+  const { id, revision } = (
+    await agent.run('ask_async', {
+      title: 'Name the report',
+      background: 'It needs a title.',
+      kind: 'question',
+      blockedWork: 'Save report',
+      independentWork: 'Calculate totals',
+    })
+  ).details;
+  const store = hub.project(projectKey(home))!.store;
+  const select = vi.fn<Context['ui']['select']>(async (_, labels) => labels[0]);
+  select
+    .mockImplementationOnce(async (_, labels) => labels[0])
+    .mockResolvedValueOnce('Ask for details');
+  agent.ctx.ui.select = select;
+  agent.ctx.ui.input = async () => 'What period?';
+  await agent.answer();
+  await vi.waitFor(() =>
+    expect(agent.sendMessage.mock.calls[0]?.[0].details).toMatchObject({
+      kind: 'clarification',
+      text: 'What period?',
+      id,
+      revision,
+    }),
+  );
+  expect(store.get(id)?.resolution.state).toBe('open');
+  await agent.run('question_update', { id, revision, reply: 'Full year' });
+  agent.ctx.ui.input = async (label) => (label.startsWith('Optional') ? '' : 'Annual totals');
+  await agent.answer();
+  expect(select.mock.calls.at(-1)?.[0]).toContain('OMP: Full year');
+  await vi.waitFor(() =>
+    expect(agent.sendMessage.mock.calls[1]?.[0].details).toMatchObject({
+      kind: 'decision',
+      id,
+      submission: { answers: [{ fieldId: 'answer', value: 'Annual totals' }] },
+    }),
+  );
+});
+
+it('submits multiple picks and a custom choice only after review, leaving the first card open', async () => {
+  const { store, id: first } = await post();
+  const { id } = (
+    await agent.run('ask_async', {
+      ...question,
+      title: 'Which layers?',
+      kind: 'multi_choice',
+      allowOther: true,
+    })
+  ).details;
+  const choices = ['circle: Round', 'square: Square', 'Other', 'Review selections'];
+  agent.ctx.ui.select = async (title, labels) => {
+    if (title === 'asyncPrompts') return labels.find((l) => l.includes('layers'));
+    const pick = choices.shift();
+    expect(labels).toContain(pick);
+    return pick;
+  };
+  agent.ctx.ui.input = async (label) => (label.startsWith('Other') ? 'Triangle' : 'Keep all');
+  await agent.answer();
+  await vi.waitFor(() =>
+    expect(agent.sendMessage.mock.calls[0]?.[0].details).toMatchObject({
+      kind: 'decision',
+      id,
+      submission: {
+        answers: [{ fieldId: 'choice', value: ['circle', 'square'], other: 'Triangle' }],
+        note: 'Keep all',
+      },
+    }),
+  );
+  expect(store.get(first)?.resolution.state).toBe('open');
+  expect(store.get(id)?.resolution.state).toBe('resolved');
+});
+
+it('does not treat a cancelled multiple selection or a stale terminal confirmation as an answer', async () => {
+  const { id, revision } = (await agent.run('ask_async', { ...question, kind: 'multi_choice' }))
+    .details;
+  const store = hub.project(projectKey(home))!.store;
+  agent.ctx.ui.select = async (_, labels) =>
+    labels.includes('Review selections') ? undefined : labels[0];
+  await agent.answer();
+  expect(store.get(id)?.thread).toHaveLength(1);
+  agent.ctx.ui.select = async (_, labels) =>
+    labels.includes('Review selections') ? 'Review selections' : labels[0];
+  agent.ctx.ui.confirm = async () => {
+    store.humanReply(id, { revision, clientId: 'browser', choices: ['square'] });
+    return true;
+  };
+  await expect(agent.answer()).rejects.toThrow();
+  await vi.waitFor(() => expect(agent.sendMessage).toHaveBeenCalledTimes(1));
+  expect(store.get(id)?.thread.at(-1)?.submission?.answers).toEqual([
+    { fieldId: 'choice', value: ['square'] },
+  ]);
+});
+
+it('refuses a choice without options and a free text question with choices', async () => {
+  await expect(agent.run('ask_async', { ...question, options: undefined })).rejects.toThrow();
+  await expect(agent.run('ask_async', { ...question, kind: 'question' })).rejects.toThrow();
+  expect(hub.project(projectKey(home))).toBeUndefined();
+});
+
 it('keeps a clarification open and treats withdrawal as no decision', async () => {
   const { id, store, revision } = await post();
   agent.ctx.isIdle = () => false;

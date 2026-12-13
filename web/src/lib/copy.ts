@@ -2,7 +2,7 @@
  * What the copy buttons put on the clipboard: one message, or a whole card's
  * conversation, as Markdown you can paste into a prompt or a doc.
  */
-import type { ItemView, Message } from '../api/types';
+import { agentName, type ItemView, type Message } from '../api/types';
 import { plain } from './format';
 
 export const VERDICT_LABEL = {
@@ -53,7 +53,7 @@ function eventLine(m: Message): string | undefined {
 export function conversationText(item: ItemView): string {
   const out: string[] = [`# ${item.humanTitle ?? plain(item.title)}`, ''];
   if (item.background) out.push(item.background, '');
-  if (item.recommendation) out.push(`Claude suggests: ${item.recommendation}`);
+  if (item.recommendation) out.push(`${agentName(item)} suggests: ${item.recommendation}`);
   if (item.impact) out.push(`After you answer: ${item.impact}`);
   if (item.recommendation || item.impact) out.push('');
   if (item.options?.length) {
@@ -73,7 +73,11 @@ export function conversationText(item: ItemView): string {
     const text = [action && `_${action}_`, messageText(m)].filter(Boolean).join('\n');
     if (!text) continue;
     const who =
-      m.author === 'human' ? 'You' : m.event === 'summary' ? 'Summary (by Claude)' : 'Claude';
+      m.author === 'human'
+        ? 'You'
+        : m.event === 'summary'
+          ? 'Summary (by Claude)'
+          : agentName(item);
     out.push(`**${who}:**`, text, '');
   }
   return out.join('\n');

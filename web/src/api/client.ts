@@ -201,6 +201,17 @@ export function createClient(token: string, key: string) {
       ),
     /** Push held answers now, even though Claude is mid-task. */
     deliverNow: () => request<{ ok: true }>('/deliver-now', { method: 'POST', body: '{}' }),
+    submitText: (
+      itemId: string,
+      revision: string,
+      fieldId: string,
+      value: string,
+      clientId: string,
+    ) =>
+      request<{ item: ItemView }>(`/items/${encodeURIComponent(itemId)}/submissions`, {
+        method: 'POST',
+        body: JSON.stringify({ revision, clientId, answers: [{ fieldId, value }] }),
+      }),
     reply: (itemId: string, reply: HumanReply, clientId: string) =>
       request<{ item: ItemView }>(`/items/${encodeURIComponent(itemId)}/messages`, {
         method: 'POST',
