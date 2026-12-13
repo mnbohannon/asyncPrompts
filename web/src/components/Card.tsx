@@ -881,7 +881,7 @@ function WorkingBody({
       {
         key: JSON.stringify({ text }),
         onSuccess: () => {
-          if (isOmp(item)) draft.update({ text: '' });
+          if (isOmp(item)) draft.clearSentText();
           else draft.clear();
           setAdding(false);
         },

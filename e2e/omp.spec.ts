@@ -73,11 +73,25 @@ test('a reply preserves picks and an unrelated draft, even across a live update 
       note: 'Uppercase',
     });
   expect(store.get(second.id)?.resolution.state).toBe('open');
+  // Deliver the live update first. Hold the HTTP response until the next draft exists.
+  const answer = title.getByRole('textbox', { name: 'Your answer' });
+  await page.route(
+    `**/items/${second.id}/messages`,
+    async (route) => {
+      const response = await route.fetch();
+      await expect(answer).toHaveValue('Annual report');
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
   await title.getByRole('textbox').press('Control+Enter');
   await expect.poll(() => store.get(second.id)?.thread.at(-1)?.text).toBe('Unsent title');
   expect(store.get(second.id)?.resolution.state).toBe('open');
   store.agentReply(second.id, { text: 'Use a short title.' }, owner);
-  await title.getByRole('textbox', { name: 'Your answer' }).fill('Annual report');
+  await expect(title.getByText('Use a short title.')).toBeVisible();
+  await answer.fill('Annual report');
+  await expect(title.getByRole('button', { name: 'Send answer' })).toBeEnabled();
+  await expect(answer).toHaveValue('Annual report');
   await title.getByRole('button', { name: 'Send answer' }).click();
   await expect
     .poll(() => store.get(second.id)?.thread.at(-1)?.submission?.answers)

@@ -15,6 +15,7 @@ export interface DraftHandle {
   value: Draft;
   status: DraftStatus;
   update: (patch: Draft) => void;
+  clearSentText: () => void;
   clear: () => void;
 }
 
@@ -36,6 +37,11 @@ export function useDraft(sessionId: string, itemId: string): DraftHandle {
       return next;
     });
   }, []);
+
+  // A live reply can reopen the composer before the HTTP response arrives.
+  const clearSentText = () => {
+    if (latest.current === value) update({ text: '' });
+  };
 
   const clear = useCallback(() => {
     dirty.current = false;
@@ -69,5 +75,5 @@ export function useDraft(sessionId: string, itemId: string): DraftHandle {
     [sessionId, itemId],
   );
 
-  return { value, status, update, clear };
+  return { value, status, update, clearSentText, clear };
 }

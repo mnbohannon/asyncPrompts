@@ -212,8 +212,7 @@ export function Composer({ item, draft, action, focusCarry }: ComposerProps) {
   // Claude rewrote the card meanwhile, the server refuses it (409).
   const submit = (reply: HumanReply) =>
     action.run((clientId) => client.reply(item.id, { ...reply, revision }, clientId), {
-      onSuccess:
-        omp && !reply.choices && !reply.other ? () => draft.update({ text: '' }) : draft.clear,
+      onSuccess: omp && !reply.choices && !reply.other ? draft.clearSentText : draft.clear,
       key: JSON.stringify({ revision, reply }),
     });
 
