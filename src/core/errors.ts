@@ -1,4 +1,10 @@
-export type DomainErrorCode = 'not_found' | 'conflict' | 'invalid' | 'invalid_state';
+/** `unavailable`: the change could not be saved, so it was not made. */
+export type DomainErrorCode =
+  | 'not_found'
+  | 'conflict'
+  | 'invalid'
+  | 'invalid_state'
+  | 'unavailable';
 
 /** An expected, user-facing failure of a domain command. */
 export class DomainError extends Error {

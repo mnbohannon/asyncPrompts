@@ -11,6 +11,7 @@
  *     enablement can't change during this process's lifetime.
  * See docs/ARCHITECTURE.md §3.
  */
+import { isBound } from './decisions.js';
 import type { SessionStore } from './store.js';
 import type { DeliveryHealth, DeliveryMode, Item, Message } from './types.js';
 
@@ -106,14 +107,23 @@ export class Inbox {
     return this.#undeliveredWhere((item) => item.owner === this.#sessionId);
   }
 
-  /** Undelivered messages on cards whose owner is no longer live, oldest first. */
+  /**
+   * Undelivered messages on cards whose owner is no longer live, oldest first.
+   * Bound cards never count: only their own session may receive their events.
+   */
   orphans(): InboxEntry[] {
     return this.#undeliveredWhere(
-      (item) =>
-        item.owner !== this.#sessionId &&
-        !item.owner?.startsWith('omp_') &&
-        !this.#isLive(item.owner),
+      (item) => item.owner !== this.#sessionId && !isBound(item) && !this.#isLive(item.owner),
     );
+  }
+
+  /**
+   * What a tool result may hand over: this session's undelivered messages
+   * except those on bound cards. A bound card's event is delivered only over
+   * its typed channel, which records a receipt. A tool result is no receipt.
+   */
+  #takeable(): InboxEntry[] {
+    return this.undelivered().filter((e) => !isBound(e.item));
   }
 
   #undeliveredWhere(wanted: (item: Item) => boolean): InboxEntry[] {
@@ -155,7 +165,7 @@ export class Inbox {
   /** Return and deliver everything undelivered (the get_updates tool). */
   take(): InboxEntry[] {
     if (this.#closed) return []; // the session is gone: nothing taken now would be seen
-    const entries = this.undelivered();
+    const entries = this.#takeable();
     this.#deliver(entries);
     return entries;
   }
@@ -197,7 +207,7 @@ export class Inbox {
   acknowledge(itemId: string, ack?: string): InboxEntry[] {
     if (this.#closed) return [];
     const item = this.#store.get(itemId);
-    if (!item || item.owner !== this.#sessionId) return [];
+    if (!item || item.owner !== this.#sessionId || isBound(item)) return [];
     let undelivered = item.thread.filter((m) => m.delivery && m.delivery !== 'delivered');
     const record = ack === undefined ? undefined : this.#acks.get(ack);
     if (record && record.itemId === itemId && this.#mode !== 'poll') {
@@ -216,7 +226,7 @@ export class Inbox {
    * returns nothing if the request was cancelled.
    */
   async waitAndTake(timeoutMs: number, signal?: AbortSignal): Promise<InboxEntry[]> {
-    const ready = await this.#wait(() => this.undelivered().length, timeoutMs, signal);
+    const ready = await this.#wait(() => this.#takeable().length, timeoutMs, signal);
     return ready ? this.take() : [];
   }
 
@@ -225,7 +235,7 @@ export class Inbox {
    * adopted (see takeWithOrphans).
    */
   async waitAndTakeWithOrphans(timeoutMs: number, signal?: AbortSignal): Promise<OrphanTake> {
-    const pending = () => this.undelivered().length + this.orphans().length;
+    const pending = () => this.#takeable().length + this.orphans().length;
     const ready = await this.#wait(pending, timeoutMs, signal);
     return ready ? this.takeWithOrphans() : { entries: [], adopted: new Set() };
   }
@@ -300,7 +310,7 @@ export class Inbox {
     if (this.#channelConfirmed) return;
     this.#channelConfirmed = true;
     // The channel works, so everything already pushed has been seen.
-    const pushed = this.undelivered().filter((e) => e.message.delivery === 'pushed');
+    const pushed = this.#takeable().filter((e) => e.message.delivery === 'pushed');
     this.#store.setDelivery(new Set(pushed.map((e) => e.message.id)), 'delivered');
     this.#reportStatus();
   }

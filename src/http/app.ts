@@ -11,6 +11,7 @@ import { HTTPException } from 'hono/http-exception';
 import { streamSSE } from 'hono/streaming';
 import { getMimeType } from 'hono/utils/mime';
 import { z } from 'zod';
+import { submissionSchema } from '../core/decisions.js';
 import { DomainError } from '../core/errors.js';
 import {
   humanReplySchema,
@@ -129,7 +130,13 @@ const PROJECTS_EVERY_MS = 100;
 /** Shape of a project key; anything else is 404 before any lookup. */
 const PROJECT_KEY = /^[A-Za-z0-9_-]{1,64}$/;
 
-const DOMAIN_STATUS = { not_found: 404, conflict: 409, invalid: 400, invalid_state: 409 } as const;
+const DOMAIN_STATUS = {
+  not_found: 404,
+  conflict: 409,
+  invalid: 400,
+  invalid_state: 409,
+  unavailable: 503,
+} as const;
 
 /**
  * The page as it was when this server started, keyed by URL path. A rebuild
@@ -405,6 +412,16 @@ export function createApp(options: AppOptions): AppHandle {
       'content-disposition': 'inline',
       'x-content-type-options': 'nosniff',
     });
+  });
+
+  app.post('/api/p/:key/items/:id/submissions', async (c) => {
+    const input = submissionSchema.parse(await readJson(c));
+    const project = c.get('project');
+    const result = project.store.submit(c.req.param('id'), input);
+    return c.json(
+      { item: viewOf(project, result.item), duplicate: result.duplicate },
+      result.duplicate ? 200 : 201,
+    );
   });
 
   app.post('/api/p/:key/items/:id/messages', async (c) => {

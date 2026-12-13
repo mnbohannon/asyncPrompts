@@ -12,9 +12,9 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { AgentActivity } from '../core/activity.js';
 import { AttachmentStore } from '../core/attachments.js';
+import { isBound, isBoundOwner } from '../core/decisions.js';
 import { DomainError } from '../core/errors.js';
 import { Inbox } from '../core/inbox.js';
-import { humanReplySchema } from '../core/schema.js';
 import { type HumanReplyResult, SessionStore, statusOf } from '../core/store.js';
 import type {
   AccountUsage,
@@ -39,6 +39,7 @@ import {
   type ToolName,
 } from '../mcp/tools.js';
 import { LinkUi } from '../ui.js';
+import { applyDecision, DECISION_VERSION, decisionOwner } from './decision-channel.js';
 import { listSavedKeys, ProjectFiles, projectKey, type SavedProject } from './persist.js';
 import { SessionLink, type SessionTransport } from './session.js';
 
@@ -61,6 +62,8 @@ export interface Hello {
   delivery: DeliveryMode;
   sessionName: string;
   harness?: 'omp' | undefined;
+  decisions?: number | undefined;
+  route?: [session: string, branch: string] | undefined;
   allowOpen: boolean;
 }
 
@@ -155,6 +158,11 @@ export class Project {
         session,
         ...(options.now ? { now: options.now } : {}),
         ...(loaded.state ? { restore: loaded.state } : {}),
+        persistDecision: () => {
+          if (this.#removed) throw new Error('The project was removed.');
+          this.files.scheduleSave(() => this.#saved());
+          this.files.flush();
+        },
         attachments: AttachmentStore.restore(
           this.files.blobDir,
           loaded.state?.attachments ?? [],
@@ -164,8 +172,8 @@ export class Project {
       const dropped = this.#dropUnusedBlobs();
       this.store.subscribe((event) => {
         if (this.#removed || event.type === 'session') return;
-        this.files.scheduleSave(() => this.#saved());
-        if (event.type === 'item' && event.item.owner?.startsWith('omp_')) this.files.flush();
+        if (event.type !== 'item' || !isBound(event.item))
+          this.files.scheduleSave(() => this.#saved());
       });
       // Pruned cards (and their images) leave the file too.
       const pruned = this.store.list().length !== (loaded.state?.items.length ?? 0);
@@ -242,6 +250,7 @@ export class Project {
       unreadable: this.unreadable !== undefined,
       pinned: this.#pinned,
       sessions: [...this.sessions]
+        .filter((l) => !isBoundOwner(l.id))
         .map((l) => ({
           id: l.id,
           startedAt: l.startedAt,
@@ -271,7 +280,9 @@ export class Project {
    * connected, not_found for a session that isn't.
    */
   prompt(text: string, sessionId: string | undefined, clientId: string): HumanReplyResult {
-    const live = [...this.sessions].sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+    const live = [...this.sessions]
+      .filter((l) => !isBoundOwner(l.id))
+      .sort((a, b) => b.lastActiveAt - a.lastActiveAt);
     if (live.length === 0) {
       throw new DomainError(
         'invalid_state',
@@ -390,8 +401,8 @@ function reachRank({
 interface Attached {
   link: SessionLink;
   project: Project;
-  handlers: ToolHandlers;
-  harness?: 'omp' | undefined;
+  handlers: ToolHandlers | undefined;
+  ui: LinkUi;
   /** Record the client's latest MCP roots (attachments may be read from them). */
   setRoots: (roots: string[]) => void;
 }
@@ -665,8 +676,14 @@ export class Hub {
   ): Promise<{ sessionId: string; projectKey: string }> {
     if (
       hello.harness === 'omp'
-        ? !/^omp_[0-9a-fA-F]{48}$/.test(hello.sessionId) || hello.delivery !== 'channel'
-        : hello.sessionId.startsWith('omp_')
+        ? hello.decisions !== DECISION_VERSION ||
+          !hello.route ||
+          decisionOwner(hello.route) !== hello.sessionId ||
+          hello.delivery !== 'channel' ||
+          !transport.pushEvent
+        : isBoundOwner(hello.sessionId) ||
+          hello.decisions !== undefined ||
+          hello.route !== undefined
     ) {
       throw new Error('invalid session id or delivery mode for this harness');
     }
@@ -718,32 +735,34 @@ export class Hub {
       activity,
       transport,
       harness: hello.harness,
-      persist: () => p.files.flush(),
       now: this.#now,
     });
     let roots = hello.roots;
-    const handlers = createToolHandlers({
-      store,
-      inbox,
-      activity,
-      sessionId: id,
-      harness: hello.harness,
-      claim: makeClaim(store, id, isLive),
-      ui: new LinkUi({
-        server: async () => web,
-        projectKey: key,
-        allowOpen: hello.allowOpen,
-      }),
-      readAttachment: createFileReader(async () => (roots.length ? roots : [hello.cwd]), {
-        base: hello.cwd,
-      }),
-      earlierCount: makeEarlierCount(store, id, isLive),
-      isLive,
+    const ui = new LinkUi({
+      server: async () => web,
+      projectKey: key,
+      allowOpen: hello.allowOpen,
     });
+    const handlers =
+      hello.harness === 'omp'
+        ? undefined
+        : createToolHandlers({
+            store,
+            inbox,
+            activity,
+            sessionId: id,
+            claim: makeClaim(store, id, isLive),
+            ui,
+            readAttachment: createFileReader(async () => (roots.length ? roots : [hello.cwd]), {
+              base: hello.cwd,
+            }),
+            earlierCount: makeEarlierCount(store, id, isLive),
+            isLive,
+          });
     const attached: Attached = {
       link,
       project: p,
-      harness: hello.harness,
+      ui,
       handlers,
       setRoots: (r) => {
         roots = r;
@@ -824,32 +843,8 @@ export class Hub {
     if (attached.project.unreadable && name !== 'hook_activity') {
       return failure(UNREADABLE_MESSAGE);
     }
+    if (!attached.handlers) return failure('Use the structured decision channel.');
     attached.setRoots(roots);
-    if (attached.harness === 'omp') {
-      if (!['ask', 'reply', 'ui_link'].includes(name))
-        return failure('This tool is not available for OMP.');
-      if (name === 'ask') {
-        const input = args as { items?: unknown } | null;
-        if (
-          !Array.isArray(input?.items) ||
-          input.items.some(
-            (item: { kind?: unknown; allow_other?: unknown }) =>
-              item?.kind !== 'single_choice' || item.allow_other === true,
-          )
-        ) {
-          return failure('OMP supports single-choice questions without other answers only.');
-        }
-      }
-      if (name === 'reply' && (args as { update?: unknown } | null)?.update !== undefined) {
-        return failure('OMP questions cannot be changed.');
-      }
-      if (name === 'reply') {
-        const itemId = (args as { item_id?: unknown } | null)?.item_id;
-        if (typeof itemId !== 'string' || attached.project.store.get(itemId)?.owner !== sessionId) {
-          return failure('This question belongs to another session.');
-        }
-      }
-    }
     attached.link.lastActiveAt = this.#now();
     const parsed = z.object(TOOL_DEFS[name].inputSchema).safeParse(args ?? {});
     if (!parsed.success) return failure(z.prettifyError(parsed.error));
@@ -857,9 +852,7 @@ export class Hub {
       a: unknown,
       s: AbortSignal,
     ) => Promise<CallToolResult>;
-    const result = await handler(parsed.data, signal);
-    if (attached.harness === 'omp' && !result.isError) attached.project.files.flush();
-    return result;
+    return handler(parsed.data, signal);
   }
 
   questions(sessionId: string): Item[] {
@@ -869,45 +862,26 @@ export class Hub {
       .filter(
         (item) =>
           item.owner === sessionId &&
+          item.kind !== 'prompt' &&
           (item.resolution.state === 'open' ||
             item.thread.some((message) => message.delivery && message.delivery !== 'delivered')),
       );
   }
 
-  answer(
-    sessionId: string,
-    itemId: string,
-    revision: string,
-    choice: string,
-    note: string,
-    clientId: string,
-  ): void {
+  decision(sessionId: string, command: unknown) {
     const attached = this.#ompSession(sessionId);
-    const item = attached.project.store.get(itemId);
-    if (!item || item.owner !== sessionId || item.kind !== 'single_choice') {
-      throw new DomainError('not_found', 'No owned question with that id.');
-    }
-    attached.project.store.humanReply(
-      itemId,
-      humanReplySchema.parse({
-        revision,
-        choices: [choice],
-        text: note,
-        clientId,
-      }),
-    );
-    attached.project.files.flush();
+    return applyDecision(attached.project.store, sessionId, command);
   }
 
-  withdraw(sessionId: string, itemId: string): void {
-    const attached = this.#ompSession(sessionId);
-    attached.project.store.withdraw(itemId, sessionId);
-    attached.project.files.flush();
+  async openInbox(sessionId: string, force: boolean) {
+    const { ui } = this.#ompSession(sessionId);
+    const { link } = await ui.ensureOpen({ openBrowser: true, force });
+    return { link };
   }
 
   #ompSession(sessionId: string): Attached {
     const attached = this.#sessions.get(sessionId);
-    if (attached?.harness !== 'omp') throw new Error('not an OMP session');
+    if (!attached || attached.handlers) throw new Error('Not an OMP session.');
     if (attached.project.unreadable) throw new Error(UNREADABLE_MESSAGE);
     return attached;
   }
@@ -972,7 +946,7 @@ export class Hub {
    * pid, else by cwd when exactly one session has it; otherwise none.
    */
   #match(match: SessionMatch, what?: string): SessionLink[] {
-    const links = [...this.#sessions.values()].map((a) => a.link);
+    const links = [...this.#sessions.values()].filter((a) => a.handlers).map((a) => a.link);
     const byPid = links.filter(
       (l) => match.claudePid !== undefined && l.parentPid === match.claudePid,
     );

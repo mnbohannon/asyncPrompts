@@ -8,6 +8,19 @@
  */
 
 import { AttachmentStore } from './attachments.js';
+import {
+  FORM_LIMITS,
+  type Form,
+  historyView,
+  isBound,
+  isBoundOwner,
+  parseForm,
+  parseSubmission,
+  type Submission,
+  sameAnswers,
+  sameForm,
+  validateSubmission,
+} from './decisions.js';
 import { DomainError, notFound } from './errors.js';
 import type {
   AgentReplyInput,
@@ -60,6 +73,22 @@ export interface StoreOptions {
   /** Where images live (e.g. a project's blob dir); default in memory. */
   attachments?: AttachmentStore;
   now?: () => number;
+  /**
+   * Saves the store (call `snapshot()`) before any change to a bound card is
+   * announced. If it throws, the change is undone and the command fails with
+   * DomainError `unavailable`.
+   */
+  persistDecision?: () => void;
+  /** A short unique token, for card ids and message ids on bound cards. Default: 16 random hex digits. */
+  uid?: () => string;
+}
+
+/** The state of a bound card before a change, to restore if saving it fails. */
+interface Checkpoint {
+  id: string;
+  /** Undefined: the card is new. */
+  before: Item | undefined;
+  seq: number;
 }
 
 export interface HumanReplyResult {
@@ -92,6 +121,7 @@ const SUMMARIZE_REFUSED = {
   short: 'This card is too short to summarize.',
 } as const;
 const RETENTION_MS = 30 * 24 * 3600_000;
+const defaultUid = () => crypto.randomUUID().replaceAll('-', '').slice(0, 16);
 
 export class SessionStore {
   readonly #items = new Map<string, Item>();
@@ -99,12 +129,16 @@ export class SessionStore {
   readonly #now: () => number;
   #session: SessionInfo;
   #seq = 0;
+  readonly #persist: (() => void) | undefined;
+  readonly #uid: () => string;
 
   /** Images attached to cards and replies in this session. */
   readonly attachments: AttachmentStore;
 
   constructor(options: StoreOptions) {
     this.#now = options.now ?? Date.now;
+    this.#persist = options.persistDecision;
+    this.#uid = options.uid ?? defaultUid;
     this.attachments = options.attachments ?? new AttachmentStore();
     this.#session = {
       ...options.session,
@@ -118,7 +152,10 @@ export class SessionStore {
   #restore(state: PersistedState, retentionMs: number): void {
     const cutoff = this.#now() - retentionMs;
     for (const item of clone(state.items)) {
-      if (item.resolution.state === 'resolved' && item.resolution.at < cutoff) continue;
+      if (item.resolution.state === 'resolved' && item.resolution.at < cutoff) {
+        // A bound card whose delivery is unconfirmed outlives the retention: the answer may still be owed.
+        if (!(isBound(item) && undelivered(item))) continue;
+      }
       this.#items.set(item.id, item);
     }
     this.#seq = state.seq;
@@ -167,7 +204,7 @@ export class SessionStore {
         throw new DomainError('invalid', 'Only the human starts a "prompt" card.');
       }
       const existing = this.#items.get(input.id);
-      if (existing && (owner?.startsWith('omp_') || existing.owner?.startsWith('omp_'))) {
+      if (existing && (isBoundOwner(owner) || isBound(existing))) {
         throw new DomainError('conflict', `Item "${input.id}" cannot be replaced.`);
       }
       if (existing && !replaceable(existing)) {
@@ -219,17 +256,137 @@ export class SessionStore {
       if (previous) {
         freed.push(...previous.thread.flatMap((m) => m.attachments ?? []).map((a) => a.id));
       }
+      const checkpoint = this.#checkpoint(item.id, isBoundOwner(owner));
       this.#items.set(item.id, item);
       const message = this.#append(item, {
         author: 'agent',
         event: 'post',
         attachments: refsByInput[index],
       });
-      return this.#commit(item, message);
+      return this.#commit(item, message, checkpoint);
     });
     // Free the replaced posts' images that nothing in this batch still uses.
     this.attachments.remove(freed.filter((id) => !keptIds.has(id)));
     return created;
+  }
+
+  // ── decision forms (bound cards) ───────────────────────────────────────
+
+  /** The form card that `owner` posted under the session-local id `localId`. */
+  findForm(owner: string, localId: string): Item | undefined {
+    const item = this.#formOf(owner, localId);
+    return item && clone(item);
+  }
+
+  /**
+   * Post a typed form for `owner`, or revise it. The card gets its own unique
+   * id: `form.id` is local to the owner, so two owners can reuse one.
+   *
+   * Without `previousRevision`: a new card. The same form again from the same
+   * owner returns the card as it is (a retry). A different form under an id in
+   * use is a conflict.
+   *
+   * With `previousRevision` (the card's thread[0].id): replace the form, only
+   * while the card is open and `previousRevision` is still current. The new
+   * revision gets a fresh thread, and the old form and thread stay in
+   * `item.revisions`. Refused while the human's messages are still undelivered:
+   * the revision would bury them. A revision identical to the current one
+   * changes nothing.
+   */
+  postForm(owner: string, input: Form, previousRevision?: string): Item {
+    if (!isBoundOwner(owner)) throw new DomainError('invalid', 'A form needs an OMP session.');
+    const form = parseForm(input);
+    const current = this.#formOf(owner, form.id);
+    if (previousRevision === undefined) {
+      if (!current) return this.#newForm(owner, form);
+      if (current.form && sameForm(current.form, form)) return clone(current);
+      throw new DomainError(
+        'conflict',
+        `Form "${form.id}" already exists in this session. Revise it with its revision, or use a new id.`,
+      );
+    }
+    const revision = current?.thread[0]?.id;
+    if (!current?.form || !revision) {
+      throw new DomainError('not_found', `No form "${form.id}" to revise.`);
+    }
+    // A retry of a revision that was made: its predecessor is the last archived one.
+    if (current.revisions?.at(-1)?.revision === previousRevision && sameForm(current.form, form)) {
+      return clone(current);
+    }
+    if (current.resolution.state !== 'open') {
+      throw new DomainError('invalid_state', `Form "${form.id}" is closed. Post a new form.`);
+    }
+    if (previousRevision !== revision) {
+      throw new DomainError(
+        'conflict',
+        `Form "${form.id}" has a newer revision than the one you revised.`,
+      );
+    }
+    if (sameForm(current.form, form)) return clone(current);
+    if (undelivered(current)) {
+      throw new DomainError(
+        'conflict',
+        `The human sent messages on "${form.id}" that you have not received. Read them first.`,
+      );
+    }
+    if ((current.revisions?.length ?? 0) >= FORM_LIMITS.revisions) {
+      throw new DomainError('invalid_state', `Form "${form.id}" has too many revisions.`);
+    }
+    const checkpoint = this.#checkpoint(current.id);
+    current.revisions = [
+      ...(current.revisions ?? []),
+      { revision, form: current.form, replacedAt: this.#now(), thread: current.thread },
+    ];
+    this.#setForm(current, form);
+    current.thread = [];
+    current.resolution = { state: 'open' };
+    current.optionsVersion += 1;
+    const message = this.#append(current, { author: 'agent', event: 'post' });
+    return this.#commit(current, message, checkpoint);
+  }
+
+  #formOf(owner: string, localId: string): Item | undefined {
+    for (const item of this.#items.values()) {
+      if (item.owner === owner && item.form?.id === localId) return item;
+    }
+    return undefined;
+  }
+
+  #setForm(item: Item, form: Form): void {
+    item.form = clone(form);
+    const field = form.fields.length === 1 ? form.fields[0] : undefined;
+    const single = field?.kind === 'single_choice';
+    item.kind = single ? 'single_choice' : 'question';
+    item.options = single ? field.options : undefined;
+    item.allowOther = single ? field.allowOther : undefined;
+    item.title = form.title;
+    item.background = form.background;
+    item.impact = form.blockedWork;
+    item.recommendation = form.recommendation;
+  }
+
+  #newForm(owner: string, form: Form): Item {
+    let id: string;
+    do id = `f_${this.#uid()}`;
+    while (this.#items.has(id));
+    const at = this.#now();
+    const item: Item = {
+      id,
+      kind: 'question',
+      title: form.title,
+      owner,
+      optionsVersion: 1,
+      thread: [],
+      resolution: { state: 'open' },
+      createdAt: at,
+      updatedAt: at,
+      version: 0,
+    };
+    this.#setForm(item, form);
+    const checkpoint = this.#checkpoint(id, true);
+    this.#items.set(id, item);
+    const message = this.#append(item, { author: 'agent', event: 'post' });
+    return this.#commit(item, message, checkpoint);
   }
 
   /** Bytes of images that re-posting these ids would free (for the budget check). */
@@ -243,9 +400,21 @@ export class SessionStore {
     return bytes;
   }
 
-  agentReply(itemId: string, input: AgentReplyInput): Item {
+  agentReply(itemId: string, input: AgentReplyInput, owner?: string): Item {
     const item = this.#require(itemId);
+    if (isBound(item)) {
+      if (item.owner !== owner) {
+        throw new DomainError('conflict', 'This question belongs to another session.');
+      }
+      if (input.update || input.work) {
+        throw new DomainError(
+          'invalid',
+          'A bound question cannot be changed or given a status. Revise a form with postForm.',
+        );
+      }
+    }
     this.#assertNotResolved(item, 'reply to');
+    const checkpoint = this.#checkpoint(item.id);
     this.#assertCapacity(item, LIMITS.threadMessages);
     if (input.work) this.#assertBlocker(item, input.work);
     const changes = input.update ? this.#applyPatch(item, input.update) : [];
@@ -262,7 +431,7 @@ export class SessionStore {
       work: input.work?.state,
       priority: priority && { level: priority.level, reason: priority.reason },
     });
-    return this.#commit(item, message);
+    return this.#commit(item, message, checkpoint);
   }
 
   /** Open cards the agent marked as blocked by `itemId`. */
@@ -279,6 +448,9 @@ export class SessionStore {
    */
   setWork(itemId: string, input: WorkInput | null): Item {
     const item = this.#require(itemId);
+    if (isBound(item)) {
+      throw new DomainError('invalid_state', `"${itemId}" is a bound question. It has no status.`);
+    }
     this.#assertNotResolved(item, 'set the status of');
     if (input) this.#assertBlocker(item, input);
     item.work = input ? this.#work(input) : undefined;
@@ -288,7 +460,7 @@ export class SessionStore {
   /** Hand a card to another session. Page-only: no thread message. */
   setOwner(itemId: string, owner: string): Item {
     const item = this.#require(itemId);
-    if (item.owner?.startsWith('omp_') && item.owner !== owner) {
+    if (isBound(item) ? item.owner !== owner : isBoundOwner(owner)) {
       throw new DomainError('conflict', `Item "${itemId}" belongs to an OMP session.`);
     }
     item.owner = owner;
@@ -305,8 +477,9 @@ export class SessionStore {
     const item = this.#require(itemId);
     const value = title?.trim() || undefined;
     if (value === item.humanTitle) return clone(item);
+    const checkpoint = this.#checkpoint(item.id);
     item.humanTitle = value;
-    return this.#commit(item);
+    return this.#commit(item, undefined, checkpoint);
   }
 
   /**
@@ -316,8 +489,9 @@ export class SessionStore {
   setHumanPriority(itemId: string, level: PriorityLevel | undefined): Item {
     const item = this.#require(itemId);
     if (level === item.humanPriority) return clone(item);
+    const checkpoint = this.#checkpoint(item.id);
     item.humanPriority = level;
-    return this.#commit(item);
+    return this.#commit(item, undefined, checkpoint);
   }
 
   /** Pin a card to the top of its section, or unpin it. Page-only, open cards only. */
@@ -326,15 +500,50 @@ export class SessionStore {
     if (pinned) this.#assertNotResolved(item, 'pin');
     const value = pinned ? true : undefined;
     if (value === item.pinned) return clone(item);
+    const checkpoint = this.#checkpoint(item.id);
     item.pinned = value;
-    return this.#commit(item);
+    return this.#commit(item, undefined, checkpoint);
   }
 
   humanReply(itemId: string, input: HumanReplyInput): HumanReplyResult {
     const item = this.#require(itemId);
+    const bound = isBound(item);
+    if (bound) {
+      const { revision, clientId } = input;
+      if (revision === undefined || !clientId) {
+        throw new DomainError(
+          'invalid',
+          'A reply to this question needs the revision you answered and a client id.',
+        );
+      }
+      if (revision !== item.thread[0]?.id) {
+        throw new DomainError('conflict', 'The question changed. Review the current revision.');
+      }
+      // A choice from the existing browser composer is an explicit submission, not a comment.
+      const field = item.form?.fields[0];
+      if (field && item.kind === 'single_choice' && (input.choices?.length || input.other)) {
+        if (input.verdict || (input.choices?.length ?? 0) > 1) {
+          throw new DomainError('invalid', 'Choose one option.');
+        }
+        if (input.optionsVersion !== undefined && input.optionsVersion !== item.optionsVersion) {
+          throw new DomainError('conflict', 'Review the current options before you answer.');
+        }
+        return this.submit(itemId, {
+          revision,
+          clientId,
+          answers: [{ fieldId: field.id, value: input.choices?.[0], other: input.other }],
+          note: input.text,
+        });
+      }
+    }
     if (input.clientId) {
       const existing = item.thread.find((m) => m.clientId === input.clientId);
-      if (existing) return { item: clone(item), message: clone(existing), duplicate: true };
+      if (existing) {
+        if (bound && !sameReply(existing, input)) {
+          throw new DomainError('conflict', 'That client id was used for a different reply.');
+        }
+        return { item: clone(item), message: clone(existing), duplicate: true };
+      }
     }
     this.#assertNotResolved(item, 'reply to');
     this.#assertCapacity(item, LIMITS.threadMessages);
@@ -354,12 +563,16 @@ export class SessionStore {
         `The options of "${item.id}" changed since you loaded them. Review and choose again.`,
       );
     }
-    if (item.owner?.startsWith('omp_') && (input.verdict || input.other)) {
+    if (item.form && input.choices?.length) {
+      throw new DomainError('invalid', 'Submit the form to answer it. A reply is a clarification.');
+    }
+    if (bound && (input.verdict || input.other)) {
       throw new DomainError('invalid', 'Choose an option or send a clarification.');
     }
     const choices = this.#resolveChoices(item, input);
-    if (item.owner?.startsWith('omp_') && choices?.length) {
-      item.resolution = { state: 'resolved', at: this.#now() };
+    const checkpoint = this.#checkpoint(item.id);
+    if (bound && choices?.length) {
+      item.resolution = { state: 'resolved', at: this.#now(), outcome: 'submitted' };
       item.work = undefined;
       item.pinned = undefined;
     }
@@ -381,7 +594,62 @@ export class SessionStore {
       clientId: input.clientId,
       delivery: 'pending',
     });
-    const committed = this.#commit(item, message);
+    const committed = this.#commit(item, message, checkpoint);
+    return { item: committed, message: clone(message), duplicate: false };
+  }
+
+  /**
+   * The human submits a form card: one explicit answer to the revision they saw.
+   * The first valid submission closes the card (outcome `submitted`). Every
+   * later one is refused, and so is one for a revision the agent has replaced.
+   * Idempotent on `clientId`: a retry with the same answers is a duplicate, and
+   * the same id with other answers is a conflict.
+   */
+  submit(itemId: string, raw: Submission): HumanReplyResult {
+    const item = this.#require(itemId);
+    const form = item.form;
+    if (!form) throw new DomainError('invalid', `"${item.id}" is not a form.`);
+    const input = parseSubmission(raw);
+    const prior = item.thread.find((m) => m.clientId === input.clientId);
+    if (prior) {
+      const same =
+        prior.event === 'submission' &&
+        prior.submission &&
+        sameAnswers(prior.submission, validateSubmission(form, input));
+      if (!same)
+        throw new DomainError('conflict', 'That client id was used for a different answer.');
+      return { item: clone(item), message: clone(prior), duplicate: true };
+    }
+    const r = item.resolution;
+    if (r.state === 'resolved') {
+      throw new DomainError(
+        'invalid_state',
+        r.outcome === 'withdrawn'
+          ? 'The agent withdrew this question.'
+          : 'This question is already answered.',
+      );
+    }
+    if (input.revision !== item.thread[0]?.id) {
+      throw new DomainError(
+        'conflict',
+        `The agent revised "${form.id}" since you loaded it. Read it again before answering.`,
+      );
+    }
+    const clean = validateSubmission(form, input);
+    this.#assertCapacity(item, LIMITS.threadMessages);
+    const checkpoint = this.#checkpoint(item.id);
+    item.resolution = { state: 'resolved', at: this.#now(), outcome: 'submitted' };
+    item.work = undefined;
+    item.pinned = undefined;
+    const message = this.#append(item, {
+      author: 'human',
+      event: 'submission',
+      submission: clean,
+      clientId: clean.clientId,
+      delivery: 'pending',
+      ...historyView(form, clean),
+    });
+    const committed = this.#commit(item, message, checkpoint);
     return { item: committed, message: clone(message), duplicate: false };
   }
 
@@ -434,23 +702,37 @@ export class SessionStore {
     });
   }
 
+  /**
+   * The agent takes back a bound question it owns. A withdrawal is not an
+   * answer and not a resolution by consent: the card closes with outcome
+   * `withdrawn`. Withdrawing again is a no-op. A submitted card cannot be withdrawn.
+   */
   withdraw(itemId: string, owner: string): Item {
     const item = this.#require(itemId);
-    if (item.owner !== owner || !owner.startsWith('omp_')) {
+    if (item.owner !== owner || !isBound(item)) {
       throw new DomainError('conflict', 'This question belongs to another session.');
     }
-    if (item.resolution.state !== 'open') {
+    const r = item.resolution;
+    if (r.state === 'resolved' && r.outcome === 'withdrawn') return clone(item);
+    if (r.state !== 'open') {
       throw new DomainError('invalid_state', 'This question is no longer open.');
     }
-    item.resolution = { state: 'resolved', summary: 'Withdrawn', at: this.#now() };
+    this.#assertCapacity(item, LIMITS.threadMessages + RESOLUTION_HEADROOM);
+    const checkpoint = this.#checkpoint(item.id);
+    item.resolution = {
+      state: 'resolved',
+      summary: 'Withdrawn',
+      at: this.#now(),
+      outcome: 'withdrawn',
+    };
     item.work = undefined;
     item.pinned = undefined;
     const message = this.#append(item, {
       author: 'agent',
-      event: 'resolve_accept',
+      event: 'withdraw',
       text: 'Withdrawn',
     });
-    return this.#commit(item, message);
+    return this.#commit(item, message, checkpoint);
   }
 
   // ── summarizing a card ─────────────────────────────────────────────────
@@ -464,6 +746,7 @@ export class SessionStore {
     input: { mode: SummaryMode; clientId?: string | undefined },
   ): HumanReplyResult {
     const item = this.#require(itemId);
+    this.#assertUnbound(item, 'summarize');
     if (input.clientId) {
       const existing = item.thread.find((m) => m.clientId === input.clientId);
       if (existing) return { item: clone(item), message: clone(existing), duplicate: true };
@@ -485,6 +768,7 @@ export class SessionStore {
   /** Claude's summary, answering the human's latest request. Work and resolution stand. */
   agentSummary(itemId: string, input: { text: string }): Item {
     const item = this.#require(itemId);
+    this.#assertUnbound(item, 'summarize');
     this.#assertNotResolved(item, 'summarize');
     const request = pendingRequest(item);
     if (!request) {
@@ -511,6 +795,7 @@ export class SessionStore {
    */
   deleteSummarized(itemId: string, summaryId?: string): Item {
     const item = this.#require(itemId);
+    this.#assertUnbound(item, 'delete messages of');
     const view = summaryView(item);
     if (view.mode !== 'delete') {
       throw this.#stateError(item, 'has no summary whose earlier messages can be deleted');
@@ -549,10 +834,7 @@ export class SessionStore {
    */
   clearResolved(): string[] {
     const gone = [...this.#items.values()].filter(
-      (i) =>
-        i.resolution.state === 'resolved' &&
-        (!i.owner?.startsWith('omp_') ||
-          !i.thread.some((m) => m.delivery && m.delivery !== 'delivered')),
+      (i) => i.resolution.state === 'resolved' && !(isBound(i) && undelivered(i)),
     );
     if (gone.length === 0) return [];
     for (const item of gone) this.#items.delete(item.id);
@@ -579,7 +861,7 @@ export class SessionStore {
     options: { summary?: string | undefined; clientId?: string | undefined } = {},
   ): Item {
     const item = this.#require(itemId);
-    if (item.owner?.startsWith('omp_')) {
+    if (isBound(item)) {
       throw new DomainError('invalid_state', 'OMP questions cannot use the resolution protocol.');
     }
     const { clientId } = options;
@@ -645,14 +927,13 @@ export class SessionStore {
   setDelivery(messageIds: ReadonlySet<string>, state: Delivery): void {
     const rank: Record<Delivery, number> = { pending: 0, pushed: 1, delivered: 2 };
     for (const item of this.#items.values()) {
-      let changed = false;
-      for (const m of item.thread) {
-        if (m.delivery && messageIds.has(m.id) && rank[state] > rank[m.delivery]) {
-          m.delivery = state;
-          changed = true;
-        }
-      }
-      if (changed) this.#commit(item);
+      const moving = item.thread.filter(
+        (m) => m.delivery && messageIds.has(m.id) && rank[state] > rank[m.delivery],
+      );
+      if (moving.length === 0) continue;
+      const checkpoint = this.#checkpoint(item.id);
+      for (const m of moving) m.delivery = state;
+      this.#commit(item, undefined, checkpoint);
     }
   }
 
@@ -696,6 +977,16 @@ export class SessionStore {
       throw new DomainError(
         'invalid_state',
         `The thread of "${item.id}" is full (${item.thread.length} messages). Resolve it and post a new item.`,
+      );
+    }
+  }
+
+  /** Bound cards keep their whole thread and their own rules: no summaries. */
+  #assertUnbound(item: Item, verb: string): void {
+    if (isBound(item)) {
+      throw new DomainError(
+        'invalid_state',
+        `Cannot ${verb} "${item.id}": it is a bound question.`,
       );
     }
   }
@@ -811,14 +1102,46 @@ export class SessionStore {
 
   #append(item: Item, fields: Omit<Message, 'id' | 'seq' | 'at'>): Message {
     const seq = ++this.#seq;
-    const message: Message = { id: `m${seq}`, seq, at: this.#now(), ...stripUndefined(fields) };
+    // Ids on bound cards are also unique across projects: a revision or a receipt
+    // must name one message, whichever project's `m5` it might look like.
+    const id = isBound(item) ? `m${seq}-${this.#uid()}` : `m${seq}`;
+    const message: Message = { id, seq, at: this.#now(), ...stripUndefined(fields) };
     item.thread.push(message);
     return message;
   }
 
-  #commit(item: Item, message?: Message): Item {
+  /**
+   * The state to return to if saving a bound card fails. Take it BEFORE the
+   * first change. `bound`: the card will be bound (it does not exist yet).
+   */
+  #checkpoint(id: string, bound?: boolean): Checkpoint | undefined {
+    if (!this.#persist) return undefined;
+    const existing = this.#items.get(id);
+    if (!(bound ?? (existing !== undefined && isBound(existing)))) return undefined;
+    return { id, before: existing && clone(existing), seq: this.#seq };
+  }
+
+  /**
+   * Bound cards are saved first: `persistDecision` runs after the change and
+   * before any listener hears of it. If it throws, the change is undone and
+   * nothing is emitted, so no one sees a decision the disk does not hold.
+   */
+  #commit(item: Item, message?: Message, checkpoint?: Checkpoint): Item {
     item.version += 1;
     item.updatedAt = this.#now();
+    if (this.#persist && isBound(item)) {
+      try {
+        this.#persist();
+      } catch (error) {
+        console.error('[asyncPrompts] could not save a decision change:', error);
+        if (checkpoint) {
+          if (checkpoint.before) this.#items.set(checkpoint.id, checkpoint.before);
+          else this.#items.delete(checkpoint.id);
+          this.#seq = checkpoint.seq;
+        }
+        throw new DomainError('unavailable', 'The change could not be saved, so it was not made.');
+      }
+    }
     this.#emit({ type: 'item', item, message });
     return clone(item);
   }
@@ -840,6 +1163,22 @@ const other = (actor: Author): Author => (actor === 'agent' ? 'human' : 'agent')
 
 /** A card can be re-posted under its id until anything follows the original post. */
 const replaceable = (item: Item) => item.thread.length === 1 && item.resolution.state === 'open';
+
+/** The human sent something the agent's side has not confirmed receiving. */
+const undelivered = (item: Item) =>
+  item.thread.some((m) => m.delivery && m.delivery !== 'delivered');
+
+/** Whether a stored human reply is the one `input` asks for again. */
+function sameReply(message: Message, input: HumanReplyInput): boolean {
+  return (
+    message.author === 'human' &&
+    message.event === 'reply' &&
+    (message.text ?? '') === (input.text ?? '') &&
+    (message.other ?? '') === (input.other ?? '') &&
+    message.verdict === input.verdict &&
+    JSON.stringify(message.choices?.map((c) => c.id) ?? []) === JSON.stringify(input.choices ?? [])
+  );
+}
 
 function stripUndefined<T extends object>(obj: T): T {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;

@@ -14,10 +14,12 @@ import type { SessionStore } from '../core/store.js';
 import type { Item, Message } from '../core/types.js';
 import { log } from '../log.js';
 import { channelMeta, formatHumanEvent } from '../mcp/format.js';
+import { type DecisionEvent, eventFor } from './decision-channel.js';
 
 /** How the hub reaches one session: a channel notification, resolved once written. */
 export interface SessionTransport {
   push(content: string, meta: Record<string, string>): Promise<void>;
+  pushEvent?(event: DecisionEvent): Promise<void>;
   /**
    * Drop this connection: the same session attached again on a new one.
    * Its calls in flight are aborted and its unconfirmed pushes fail.
@@ -41,7 +43,6 @@ export interface SessionLinkOptions {
   activity: AgentActivity;
   transport: SessionTransport;
   harness?: 'omp' | undefined;
-  persist?: (() => void) | undefined;
   /** Whether the transport can take a push now (default: until dispose). */
   connected?: () => boolean;
   now?: () => number;
@@ -65,8 +66,7 @@ export class SessionLink {
   readonly #store: SessionStore;
   readonly #connected: () => boolean;
   readonly #omp: boolean;
-  readonly #persist: () => void;
-  /** Pushes in flight: delivery flips to 'pushed' only once the write is done. */
+  /** OMP saves attempts before transmission. MCP marks a push after the write. */
   readonly #inFlight = new Map<string, Promise<void>>();
   readonly #offIdle: () => void;
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -82,7 +82,6 @@ export class SessionLink {
     this.transport = options.transport;
     this.#store = options.store;
     this.#omp = options.harness === 'omp';
-    this.#persist = options.persist ?? (() => {});
     this.#connected = options.connected ?? (() => true);
     this.startedAt = (options.now ?? Date.now)();
     this.lastActiveAt = this.startedAt;
@@ -128,25 +127,19 @@ export class SessionLink {
   #push(item: Item, message: Message): void {
     if (this.#disposed || !this.#connected() || this.#inFlight.has(message.id)) return;
     if (this.#omp) {
+      const send = this.transport.pushEvent;
+      if (!send) return;
+      const ids = new Set([message.id]);
+      let event: DecisionEvent;
       try {
-        this.#store.setDelivery(new Set([message.id]), 'pushed');
-        this.#persist();
+        event = eventFor(item, message);
+        this.#store.setDelivery(ids, 'pushed');
       } catch (error) {
-        log.warn('could not persist OMP delivery attempt:', error);
+        log.warn('could not prepare OMP delivery:', error);
         return;
       }
-      const content = JSON.stringify({
-        id: item.id,
-        title: item.title,
-        blockedWork: item.impact,
-        message,
-      });
-      const pushing = Promise.resolve()
-        .then(() => this.transport.push(content, {}))
-        .then(() => {
-          this.#store.setDelivery(new Set([message.id]), 'delivered');
-          this.#persist();
-        })
+      const pushing = send(event)
+        .then(() => this.#store.setDelivery(ids, 'delivered'))
         .catch((error: unknown) => log.warn('OMP push not confirmed:', error))
         .finally(() => this.#inFlight.delete(message.id));
       this.#inFlight.set(message.id, pushing);

@@ -7,6 +7,13 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { Item } from '../core/types.js';
 import type { ToolName } from '../mcp/tools.js';
+import {
+  DECISION_VERSION,
+  type DecisionCommand,
+  type DecisionEvent,
+  type DecisionResult,
+  resultSchema,
+} from './decision-channel.js';
 import type { Hello } from './hub.js';
 import {
   type HubMessage,
@@ -44,6 +51,7 @@ const attachedSchema = z.object({
   sessionId: z.string(),
   projectKey: z.string(),
   harness: z.literal('omp').optional(),
+  decisions: z.literal(DECISION_VERSION).optional(),
 });
 
 interface Pending {
@@ -63,6 +71,7 @@ export class HubClient {
   #nextId = 1;
   readonly #pending = new Map<number, Pending>();
   #onPush: PushHandler | undefined;
+  #onEvent: ((event: DecisionEvent) => Promise<void>) | undefined;
   readonly #onClose: (() => void)[] = [];
   #closed = false;
   #lastError: Error | undefined;
@@ -95,7 +104,11 @@ export class HubClient {
       this.#socket?.destroy();
       throw new HubError('protocol', 'the hub sent a malformed hello reply');
     }
-    if (h.harness !== result.data.harness || h.sessionId !== result.data.sessionId) {
+    if (
+      h.harness !== result.data.harness ||
+      h.sessionId !== result.data.sessionId ||
+      (h.harness === 'omp' && result.data.decisions !== DECISION_VERSION)
+    ) {
       this.close();
       throw new HubError('protocol', 'The hub did not confirm this session and harness.');
     }
@@ -116,19 +129,17 @@ export class HubClient {
     return (await this.#request({ t: 'questions' }, signal)) as Item[];
   }
 
-  async answer(
-    id: string,
-    revision: string,
-    choice: string,
-    note: string,
-    clientId: string,
-    signal: AbortSignal,
-  ): Promise<void> {
-    await this.#request({ t: 'answer', itemId: id, revision, choice, note, clientId }, signal);
+  async decision(command: DecisionCommand, signal: AbortSignal): Promise<DecisionResult> {
+    return resultSchema.parse(await this.#request({ t: 'decision', command }, signal));
   }
 
-  async withdraw(id: string, signal: AbortSignal): Promise<void> {
-    await this.#request({ t: 'withdraw', itemId: id }, signal);
+  async inbox(force: boolean, signal: AbortSignal): Promise<string | undefined> {
+    const result = await this.#request({ t: 'inbox', force }, signal);
+    return z.object({ link: z.string().optional() }).parse(result).link;
+  }
+
+  onEvent(fn: (event: DecisionEvent) => Promise<void>): void {
+    this.#onEvent = fn;
   }
 
   /** Who delivers the hub's pushes (one handler; a later call replaces it). Set it before hello. */
@@ -188,7 +199,7 @@ export class HubClient {
       this.#socket?.destroy();
       return;
     }
-    if (message.t === 'push') {
+    if (message.t === 'push' || message.t === 'event') {
       this.#deliver(message).catch((error: unknown) => {
         this.#lastError = error instanceof Error ? error : new Error(String(error));
         this.#socket?.destroy();
@@ -205,17 +216,22 @@ export class HubClient {
     }
   }
 
-  async #deliver({ pushId, content, meta }: Extract<HubMessage, { t: 'push' }>): Promise<void> {
+  async #deliver(message: Extract<HubMessage, { t: 'push' | 'event' }>): Promise<void> {
+    const { pushId } = message;
     let ok = false;
     try {
-      if (this.#onPush) {
-        await this.#onPush(content, meta);
+      if (message.t === 'event' && this.#onEvent) {
+        await this.#onEvent(message.event);
+        ok = true;
+      } else if (message.t === 'push' && this.#onPush) {
+        await this.#onPush(message.content, message.meta);
         ok = true;
       }
     } catch {
-      // ok stays false: the hub keeps the answer undelivered and offers it again.
+      // An OMP attempt without a receipt stays uncertain. MCP retains its normal retry policy.
     }
-    this.#write({ t: 'pushed', pushId, ok });
+    const eventId = message.t === 'event' ? message.event.eventId : undefined;
+    this.#write({ t: 'pushed', pushId, ok, eventId });
   }
 
   #write(message: object): void {

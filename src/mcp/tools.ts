@@ -8,6 +8,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { AgentActivity } from '../core/activity.js';
 import { ATTACHMENT_LIMITS, AttachmentStore } from '../core/attachments.js';
+import { isBound, isBoundOwner } from '../core/decisions.js';
 import { DomainError, notFound } from '../core/errors.js';
 import type { Inbox, InboxEntry } from '../core/inbox.js';
 import {
@@ -445,7 +446,6 @@ export interface ToolContext {
   inbox: Inbox;
   activity: AgentActivity;
   sessionId: string;
-  harness?: 'omp' | undefined;
   /**
    * Change card `itemId` with `write`, then make it this session's (adopt an
    * orphan). Throws `conflict` before writing if another live session owns
@@ -475,7 +475,7 @@ export function assertNotLiveElsewhere(
   if (
     owner !== undefined &&
     owner !== sessionId &&
-    (owner.startsWith('omp_') || sessionId.startsWith('omp_') || isLive(owner))
+    (isBoundOwner(owner) || isBoundOwner(sessionId) || isLive(owner))
   ) {
     throw new DomainError(
       'conflict',
@@ -521,10 +521,7 @@ export function makeEarlierCount(
       .list()
       .filter(
         (i) =>
-          statusOf(i) !== 'resolved' &&
-          i.owner !== sessionId &&
-          !i.owner?.startsWith('omp_') &&
-          !isLive(i.owner),
+          statusOf(i) !== 'resolved' && i.owner !== sessionId && !isBound(i) && !isLive(i.owner),
       ).length;
 }
 
@@ -557,26 +554,15 @@ export function createToolHandlers(ctx: ToolContext): ToolHandlers {
    * anything piggybacked on it would be marked delivered but never seen.
    */
   const tool =
-    <A>(
-      handler: (
-        args: A,
-        signal: AbortSignal,
-      ) =>
-        | Promise<string | { text: string; link: string }>
-        | string
-        | { text: string; link: string },
-    ) =>
+    <A>(handler: (args: A, signal: AbortSignal) => Promise<string> | string) =>
     async (args: A, signal: AbortSignal): Promise<CallToolResult> => {
-      if (ctx.harness !== 'omp') activity.busy('tool');
+      activity.busy('tool');
       const piggyback = (t: string) =>
-        signal.aborted || ctx.harness === 'omp'
+        signal.aborted
           ? t
           : `${withPiggyback(t, inbox.takePiggyback(), waitingOn)}${earlierNote()}`;
       try {
-        const value = await handler(args, signal);
-        const result = text(piggyback(typeof value === 'string' ? value : value.text));
-        if (typeof value !== 'string') result.structuredContent = { link: value.link };
-        return result;
+        return text(piggyback(await handler(args, signal)));
       } catch (error) {
         if (error instanceof DomainError || error instanceof z.ZodError) {
           return failure(piggyback(toolErrorText(error)));
@@ -665,7 +651,7 @@ export function createToolHandlers(ctx: ToolContext): ToolHandlers {
       );
       const opened = await ui.ensureOpen({ openBrowser: true });
       const notes = parsed.flatMap((i) => coldReaderNotes(i).map((n) => `- ${i.id}: ${n}`));
-      const result = [
+      return [
         `Posted ${created.length} item(s) to ${opened.url} (${describeOpen(opened)}):`,
         ...created.map((i) => {
           const images = i.thread[0]?.attachments?.length;
@@ -683,9 +669,6 @@ export function createToolHandlers(ctx: ToolContext): ToolHandlers {
         deliveryHint(),
         ...linkBlock(opened),
       ].join('\n');
-      return ctx.harness === 'omp' && opened.state === 'manual' && opened.link
-        ? { text: result, link: opened.link }
-        : result;
     }),
 
     reply: tool(
@@ -714,7 +697,7 @@ export function createToolHandlers(ctx: ToolContext): ToolHandlers {
             store.agentReply(item_id, agentReplySchema.parse({ ...base, attachments: refs })),
           ),
         );
-        const unseen = ctx.harness === 'omp' ? [] : inbox.acknowledge(item_id, channel_ack);
+        const unseen = inbox.acknowledge(item_id, channel_ack);
         const changed = item.thread.at(-1)?.changes;
         const marks = cardMarks(item);
         return withUnseen(
@@ -772,7 +755,9 @@ export function createToolHandlers(ctx: ToolContext): ToolHandlers {
         signal,
       );
       if (entries.length === 0) {
-        const open = store.list().filter((i) => statusOf(i) === 'awaiting_human').length;
+        const open = store
+          .list()
+          .filter((i) => !isBound(i) && statusOf(i) === 'awaiting_human').length;
         const none = `No new human updates. ${open} item(s) are waiting on the human.`;
         if (open === 0 || inbox.health === 'channel_live') return none;
         // Nothing can wake an idle agent without a live channel: say what to do.
@@ -790,6 +775,7 @@ export function createToolHandlers(ctx: ToolContext): ToolHandlers {
     list_items: tool(({ status, item_id }: Args<'list_items'>) => {
       const items = store
         .list()
+        .filter((i) => !isBound(i))
         .filter((i) => (item_id ? i.id === item_id : true))
         .filter((i) => !status || status === 'all' || statusOf(i) === status);
       if (items.length === 0) return 'No matching items.';
@@ -809,13 +795,10 @@ export function createToolHandlers(ctx: ToolContext): ToolHandlers {
 
     ui_link: tool(async () => {
       const opened = await ui.ensureOpen({ openBrowser: true, force: true });
-      const result = [
+      return [
         `asyncPrompts UI at ${opened.url}: ${describeOpen(opened)}.`,
         ...linkBlock(opened),
       ].join('\n');
-      return ctx.harness === 'omp' && opened.state === 'manual' && opened.link
-        ? { text: result, link: opened.link }
-        : result;
     }),
 
     // Called by Claude Code hooks, not by the agent: no piggyback (the result

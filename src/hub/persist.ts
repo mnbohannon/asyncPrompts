@@ -22,6 +22,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { formSchema, submissionSchema, validateSubmission } from '../core/decisions.js';
 import { type AttachmentRef, ITEM_KINDS, type PersistedState } from '../core/types.js';
 
 export type SavedProject = PersistedState & {
@@ -52,35 +53,78 @@ const RETRY_MS = [1000, 5000] as const;
  * fit makes the file unreadable (kept as is) rather than half-loaded.
  * Loose: fields it doesn't check are kept.
  */
+const savedThread = z.array(
+  z.looseObject({
+    id: z.string(),
+    seq: z.number(),
+    author: z.enum(['agent', 'human']),
+    event: z.string(),
+    at: z.number(),
+    delivery: z.enum(['pending', 'pushed', 'delivered']).optional(),
+    submission: submissionSchema.optional(),
+  }),
+);
+
 const savedShape = z.looseObject({
-  schema: z.literal(1),
+  schema: z.union([z.literal(1), z.literal(2)]),
   seq: z.number(),
   path: z.string(),
   name: z.string().optional(),
   pinned: z.boolean().optional(),
   order: z.number().int().optional(),
   items: z.array(
-    z.looseObject({
-      id: z.string(),
-      kind: z.enum(ITEM_KINDS),
-      title: z.string(),
-      thread: z.array(
-        z.looseObject({
-          id: z.string(),
-          seq: z.number(),
-          author: z.enum(['agent', 'human']),
-          event: z.string(),
-          at: z.number(),
-          delivery: z.enum(['pending', 'pushed', 'delivered']).optional(),
-        }),
-      ),
-      resolution: z.looseObject({ state: z.enum(['open', 'proposed', 'resolved']) }),
-      optionsVersion: z.number(),
-      createdAt: z.number(),
-      updatedAt: z.number(),
-      version: z.number(),
-      owner: z.string().optional(),
-    }),
+    z
+      .looseObject({
+        id: z.string(),
+        kind: z.enum(ITEM_KINDS),
+        title: z.string(),
+        thread: savedThread,
+        form: formSchema.optional(),
+        revisions: z
+          .array(
+            z.object({
+              revision: z.string(),
+              form: formSchema,
+              replacedAt: z.number(),
+              thread: savedThread,
+            }),
+          )
+          .optional(),
+        resolution: z.looseObject({ state: z.enum(['open', 'proposed', 'resolved']) }),
+        optionsVersion: z.number(),
+        createdAt: z.number(),
+        updatedAt: z.number(),
+        version: z.number(),
+        owner: z.string().optional(),
+      })
+      .superRefine((item, ctx) => {
+        if (!item.form) {
+          if (item.revisions || item.thread.some((m) => m.submission)) {
+            ctx.addIssue({ code: 'custom', message: 'Missing form.' });
+          }
+          return;
+        }
+        if (!item.owner?.match(/^omp_[a-f0-9]{48}$/) || !item.thread[0]) {
+          ctx.addIssue({ code: 'custom', message: 'Missing decision route or revision.' });
+        }
+        for (const m of item.thread) {
+          if (!m.submission) continue;
+          if (
+            m.submission.revision !== item.thread[0]?.id ||
+            m.author !== 'human' ||
+            !m.delivery ||
+            item.resolution.state !== 'resolved'
+          ) {
+            ctx.addIssue({ code: 'custom', message: 'Invalid stored decision.' });
+            continue;
+          }
+          try {
+            validateSubmission(item.form, m.submission);
+          } catch {
+            ctx.addIssue({ code: 'custom', message: 'Invalid stored answer.' });
+          }
+        }
+      }),
   ),
   attachments: z
     .array(z.looseObject({ id: z.string(), name: z.string(), mime: z.string(), size: z.number() }))
@@ -149,8 +193,8 @@ export class ProjectFiles {
     } catch (err) {
       return { error: `${this.#file} is not valid JSON: ${(err as Error).message}` };
     }
-    const d = data as Partial<SavedProject> | null;
-    if (!d || typeof d !== 'object' || d.schema !== 1) {
+    const d = data as Partial<Omit<SavedProject, 'schema'> & { schema: number }> | null;
+    if (!d || typeof d !== 'object' || (d.schema !== 1 && d.schema !== 2)) {
       return { error: `${this.#file} has unsupported schema ${JSON.stringify(d?.schema)}` };
     }
     if (!Array.isArray(d.items) || typeof d.seq !== 'number' || typeof d.path !== 'string') {
@@ -162,7 +206,7 @@ export class ProjectFiles {
       const where = issue ? ` at ${issue.path.join('.') || '(top)'}: ${issue.message}` : '';
       return { error: `${this.#file} has malformed cards${where}` };
     }
-    return { state: { ...d, attachments: d.attachments ?? [] } as SavedProject };
+    return { state: { ...d, schema: 1, attachments: d.attachments ?? [] } as SavedProject };
   }
 
   /**
@@ -217,7 +261,9 @@ export class ProjectFiles {
       this.ensureDirs();
       const fd = openSync(tmp, 'w', 0o600);
       try {
-        writeFileSync(fd, JSON.stringify(state));
+        // Older hubs must refuse files with structured forms instead of adopting their cards.
+        const disk = state.items.some((item) => item.form) ? { ...state, schema: 2 } : state;
+        writeFileSync(fd, JSON.stringify(disk));
         fsyncSync(fd);
       } finally {
         closeSync(fd);
