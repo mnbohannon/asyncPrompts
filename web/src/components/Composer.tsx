@@ -8,7 +8,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { HumanReply, ItemView } from '../api/types';
+import { agentName, type HumanReply, type ItemView, isOmp } from '../api/types';
 import type { Action } from '../hooks/useAction';
 import type { DraftHandle } from '../hooks/useDraft';
 import { useKept } from '../hooks/useKept';
@@ -137,6 +137,8 @@ export interface ComposerProps {
 /** The input that fits the card's kind. Every kind can also send plain text. */
 export function Composer({ item, draft, action, focusCarry }: ComposerProps) {
   const { client, sessionId } = useSession();
+  const omp = isOmp(item);
+  const agent = agentName(item);
   const textRef = useCarriedFocus(focusCarry);
   const otherRef = useRef<HTMLInputElement>(null);
   const firstChoiceRef = useRef<HTMLInputElement>(null);
@@ -210,8 +212,9 @@ export function Composer({ item, draft, action, focusCarry }: ComposerProps) {
   // Claude rewrote the card meanwhile, the server refuses it (409).
   const submit = (reply: HumanReply) =>
     action.run((clientId) => client.reply(item.id, { ...reply, revision }, clientId), {
-      key: JSON.stringify(reply),
-      onSuccess: draft.clear,
+      onSuccess:
+        omp && !reply.choices && !reply.other ? () => draft.update({ text: '' }) : draft.clear,
+      key: JSON.stringify({ revision, reply }),
     });
 
   const withText = (reply: HumanReply): HumanReply => (text ? { ...reply, text } : reply);
@@ -256,23 +259,62 @@ export function Composer({ item, draft, action, focusCarry }: ComposerProps) {
 
   if (item.kind === 'question') {
     primary = sendText;
+    const field = item.form?.fields.length === 1 ? item.form.fields[0] : undefined;
+    const textAnswer = field?.kind === 'long_text' || field?.kind === 'short_text';
+    const submitAnswer = () => {
+      if (!text || !revision || !field) return nudge(textRef.current);
+      void action.run(
+        (clientId) => client.submitText(item.id, revision, field.id, text, clientId),
+        {
+          key: JSON.stringify({ revision, answer: text }),
+          onSuccess: draft.clear,
+          serverText: true,
+        },
+      );
+    };
     fields = (
       <AutoTextarea
         ref={textRef}
         className="field"
         rows={3}
         value={draft.value.text ?? ''}
-        placeholder={started ? 'Reply to Claude' : 'Write your answer'}
-        aria-label={started ? 'Reply to Claude' : 'Your answer'}
+        placeholder={started && !textAnswer ? `Reply to ${agent}` : 'Write your answer'}
+        aria-label={started && !textAnswer ? `Reply to ${agent}` : 'Your answer'}
         onChange={(e) => draft.update({ text: e.target.value })}
       />
     );
     actions = (
       <>
         <SendHint />
-        <button type="button" className="btn btn--primary" disabled={action.busy} onClick={primary}>
-          {started ? 'Send reply' : 'Send answer'}
-        </button>
+        {textAnswer ? (
+          <>
+            <button
+              type="button"
+              className="btn btn--quiet"
+              disabled={action.busy}
+              onClick={sendText}
+            >
+              Send reply
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={action.busy}
+              onClick={submitAnswer}
+            >
+              Send answer
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={action.busy}
+            onClick={primary}
+          >
+            {started || omp ? 'Send reply' : 'Send answer'}
+          </button>
+        )}
       </>
     );
   } else if (isChoice) {
@@ -374,13 +416,23 @@ export function Composer({ item, draft, action, focusCarry }: ComposerProps) {
         <Note
           draft={draft}
           inputRef={textRef}
-          label="Note for Claude"
-          placeholder="Add a note for Claude (optional)"
+          label={`Note for ${agent}`}
+          placeholder={`Add a note for ${agent} (optional)`}
         />
       </>
     );
     actions = (
       <>
+        {omp && hasPick && text && (
+          <button
+            type="button"
+            className="btn btn--quiet"
+            disabled={action.busy}
+            onClick={sendText}
+          >
+            Send reply only
+          </button>
+        )}
         <SendHint />
         <button type="button" className="btn btn--primary" disabled={action.busy} onClick={primary}>
           {!hasPick && text ? 'Send reply' : multi ? 'Send choices' : 'Send choice'}
@@ -463,7 +515,7 @@ export function Composer({ item, draft, action, focusCarry }: ComposerProps) {
       {fields}
       {optionsChanged && isChoice && !action.error && (
         <p className="alert" role="alert" data-tone="conflict">
-          Claude changed the options since you picked. Review them and choose again.
+          {agent} changed the options since you picked. Review them and choose again.
         </p>
       )}
       <ActionAlert action={action} />

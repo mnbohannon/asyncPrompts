@@ -38,6 +38,7 @@ function recorded(entry: Entry, itemId: string, eventId: string): boolean {
 // Keep only live receipt callbacks here. The hub owns all questions and decisions.
 export class Delivery {
   readonly #waiting = new Map<string, { itemId: string; finish: (error?: Error) => void }>();
+  #closed = false;
   readonly route: [string, string];
   readonly owner: string;
 
@@ -52,7 +53,9 @@ export class Delivery {
 
   current(): boolean {
     return (
-      this.route[0] === this.ctx.sessionManager.getSessionId() && branchId(this.ctx) === this.branch
+      !this.#closed &&
+      this.route[0] === this.ctx.sessionManager.getSessionId() &&
+      branchId(this.ctx) === this.branch
     );
   }
 
@@ -65,6 +68,7 @@ export class Delivery {
   }
 
   close(): void {
+    this.#closed = true;
     for (const { finish } of this.#waiting.values()) finish(new Error('OMP session changed'));
   }
 

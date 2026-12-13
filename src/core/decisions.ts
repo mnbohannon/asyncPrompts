@@ -372,6 +372,13 @@ export function historyView(
 ): Pick<Message, 'choices' | 'other' | 'text'> {
   const field = form.fields.length === 1 ? form.fields[0] : undefined;
   const answer = submission.answers[0];
+  if (
+    field &&
+    (field.kind === 'long_text' || field.kind === 'short_text') &&
+    typeof answer?.value === 'string'
+  ) {
+    return { text: [answer.value, submission.note].filter(Boolean).join('\n') };
+  }
   if (!field || !answer || !isChoiceKind(field.kind)) return {};
   const ids = Array.isArray(answer.value)
     ? answer.value

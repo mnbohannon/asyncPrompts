@@ -34,6 +34,9 @@ export interface ItemView extends Item {
   summaryView: SummaryView;
 }
 
+export const isOmp = (item: ItemView) => !!item.form || item.owner?.startsWith('omp_') === true;
+export const agentName = (item: ItemView) => (isOmp(item) ? 'OMP' : 'Claude');
+
 export interface Snapshot {
   session: SessionInfo;
   items: ItemView[];

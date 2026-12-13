@@ -247,6 +247,8 @@ export interface SessionInfo {
   listening: boolean;
   /** busy/idle from Claude Code hooks; 'unknown' when no hooks are installed. */
   activity: ActivityState;
+  /** OMP receives decisions, not messages from the general Claude prompt bar. */
+  omp?: 'only' | 'mixed' | undefined;
   /** Hub only: no Claude session is connected to this project (answers wait for the next). */
   ended?: boolean | undefined;
 }
@@ -268,7 +270,7 @@ export interface ProjectSummary {
   name: string;
   /** As the page shows it (`~/…`). */
   path: string;
-  session: Pick<SessionInfo, 'delivery' | 'listening' | 'activity' | 'ended'>;
+  session: Pick<SessionInfo, 'delivery' | 'listening' | 'activity' | 'ended' | 'omp'>;
   needs: number;
   working: number;
   resolved: number;
@@ -325,5 +327,6 @@ export interface Notice {
   projectName: string;
   itemId: string;
   title: string;
+  agent?: 'OMP';
   what: 'new' | 'reply' | 'rewrote';
 }

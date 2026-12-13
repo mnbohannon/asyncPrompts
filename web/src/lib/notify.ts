@@ -37,15 +37,14 @@ export function useNotifications() {
   };
 }
 
-/** A notification's title: what Claude did, and in which project. */
-export function noticeTitle(what: 'new' | 'reply' | 'rewrote', project: string): string {
-  const did =
-    what === 'new'
-      ? 'Claude has a question'
-      : what === 'rewrote'
-        ? 'Claude rewrote a card'
-        : 'Claude replied';
-  return project ? `${did} · ${project}` : did;
+/** Name the agent that owns the card, including in a mixed project. */
+export function noticeTitle(
+  what: 'new' | 'reply' | 'rewrote',
+  project: string,
+  agent = 'Claude',
+): string {
+  const did = what === 'new' ? 'has a question' : what === 'rewrote' ? 'rewrote a card' : 'replied';
+  return `${agent} ${did}${project ? ` · ${project}` : ''}`;
 }
 
 export function notify(title: string, body: string, tag: string, onClick?: () => void): void {

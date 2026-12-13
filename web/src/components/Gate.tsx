@@ -1,7 +1,7 @@
 import type { GateReason } from '../api/client';
 
 const HEADLINE: Record<GateReason, string> = {
-  no_link: 'Open this page from Claude.',
+  no_link: 'Open this page from OMP or Claude.',
   expired: 'This link has expired or was already used.',
   error: 'The asyncPrompts server is not answering.',
   restarted: 'asyncPrompts has restarted since this page was opened.',
@@ -16,8 +16,8 @@ export function Gate({ reason }: { reason: GateReason }) {
         <p className="gate__brand">asyncPrompts</p>
         <h1>{HEADLINE[reason]}</h1>
         <p>
-          asyncPrompts runs while a Claude session that uses it is open. Each link works once,
-          within 2 hours. Ask Claude for a new asyncPrompts link.
+          Each link works once, within 2 hours. Use /questions web in OMP or ask Claude for a new
+          asyncPrompts link.
         </p>
       </div>
     </main>

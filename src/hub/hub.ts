@@ -238,12 +238,12 @@ export class Project {
     const counts = { awaiting_human: 0, awaiting_agent: 0, resolved: 0 };
     // Messages from the prompt bar are not cards to answer.
     for (const item of this.store.list()) if (item.kind !== 'prompt') counts[statusOf(item)]++;
-    const { delivery, listening, activity, ended } = this.store.session;
+    const { delivery, listening, activity, ended, omp } = this.store.session;
     return {
       key: this.key,
       name: this.store.session.name,
       path: displayPath(this.path),
-      session: { delivery, listening, activity, ended },
+      session: { delivery, listening, activity, ended, omp },
       needs: counts.awaiting_human,
       working: counts.awaiting_agent,
       resolved: counts.resolved,
@@ -325,7 +325,12 @@ export class Project {
   refreshSession(): void {
     let worst: Pick<SessionInfo, 'delivery' | 'listening' | 'activity'> | undefined;
     let worstRank = Infinity;
+    let omp = 0;
     for (const link of this.sessions) {
+      if (isBoundOwner(link.id)) {
+        omp++;
+        continue;
+      }
       const state = {
         delivery: link.inbox.health,
         listening: link.inbox.listening,
@@ -336,8 +341,22 @@ export class Project {
     }
     this.store.updateSession(
       worst
-        ? { ...worst, ended: false }
-        : { delivery: 'poll', listening: false, activity: 'unknown', ended: true },
+        ? { ...worst, ended: false, omp: omp ? 'mixed' : undefined }
+        : omp
+          ? {
+              delivery: 'channel_live',
+              listening: false,
+              activity: 'unknown',
+              ended: false,
+              omp: 'only',
+            }
+          : {
+              delivery: 'poll',
+              listening: false,
+              activity: 'unknown',
+              ended: true,
+              omp: undefined,
+            },
     );
   }
 
@@ -592,6 +611,7 @@ export class Hub {
               projectName: project.store.session.name,
               itemId: item.id,
               title: item.humanTitle ?? item.title,
+              ...(isBound(item) && { agent: 'OMP' as const }),
               // A re-post keeps the card's version count going: only a new card is at 1.
               what: message.event === 'post' ? (item.version === 1 ? 'new' : 'rewrote') : 'reply',
             },

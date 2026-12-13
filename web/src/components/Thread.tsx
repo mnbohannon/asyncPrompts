@@ -1,5 +1,5 @@
 import { memo, useState } from 'react';
-import type { Delivery, ItemView, Message } from '../api/types';
+import { agentName, type Delivery, type ItemView, isOmp, type Message } from '../api/types';
 import { AGENT_EVENT, HUMAN_ACTION, messageText, VERDICT_LABEL } from '../lib/copy';
 import { clock, cx, list } from '../lib/format';
 import { mayNeedNudge, OWNER_GONE_TICKS } from '../lib/reach';
@@ -34,21 +34,33 @@ function changesText(changes: readonly string[]): string | null {
 }
 
 /** `gone`: the card's asking session is gone, so an undelivered message waits for Claude to check. */
-export function Ticks({ state, gone = false }: { state: Delivery; gone?: boolean }) {
+export function Ticks({
+  state,
+  gone = false,
+  omp = false,
+}: {
+  state: Delivery;
+  gone?: boolean;
+  omp?: boolean;
+}) {
   const { reach } = useSession();
   const queued = state !== 'delivered' && (gone || mayNeedNudge(reach));
   const label =
     state === 'delivered'
       ? 'Delivered'
-      : gone
-        ? OWNER_GONE_TICKS
-        : state === 'pushed'
-          ? 'Sent'
-          : reach === 'busy'
-            ? 'Queued until Claude finishes'
-            : queued
-              ? 'Sent, waiting for Claude to check in'
-              : 'Sending';
+      : omp
+        ? state === 'pushed'
+          ? 'Waiting for an OMP receipt'
+          : 'Waiting for the original OMP session'
+        : gone
+          ? OWNER_GONE_TICKS
+          : state === 'pushed'
+            ? 'Sent'
+            : reach === 'busy'
+              ? 'Queued until Claude finishes'
+              : queued
+                ? 'Sent, waiting for Claude to check in'
+                : 'Sending';
   return (
     <span className="ticks" data-state={queued ? 'pushed' : state}>
       <TicksIcon />
@@ -63,7 +75,17 @@ export const VERDICT = {
   acknowledge: { label: VERDICT_LABEL.acknowledge, icon: CheckIcon },
 } as const;
 
-function HumanMessage({ m, fresh, gone }: { m: Message; fresh: boolean; gone: boolean }) {
+function HumanMessage({
+  m,
+  fresh,
+  gone,
+  omp,
+}: {
+  m: Message;
+  fresh: boolean;
+  gone: boolean;
+  omp: boolean;
+}) {
   if (m.event === 'resolve_accept') {
     return (
       <li data-msg={m.id} className={cx('msg msg--event', fresh && 'is-new')}>
@@ -104,14 +126,24 @@ function HumanMessage({ m, fresh, gone }: { m: Message; fresh: boolean; gone: bo
       </div>
       <div className="msg__meta">
         <span>You, {clock(m.at)}</span>
-        {m.delivery && <Ticks state={m.delivery} gone={gone} />}
+        {m.delivery && <Ticks state={m.delivery} gone={gone} omp={omp} />}
         <CopyButton label="Copy message" text={() => messageText(m)} />
       </div>
     </li>
   );
 }
 
-function AgentMessage({ m, fresh, active }: { m: Message; fresh: boolean; active: boolean }) {
+function AgentMessage({
+  m,
+  fresh,
+  active,
+  agent,
+}: {
+  m: Message;
+  fresh: boolean;
+  active: boolean;
+  agent: string;
+}) {
   const event = AGENT_EVENT[m.event];
   if (event) {
     // The pending proposal's summary is shown in the banner below the thread.
@@ -130,7 +162,7 @@ function AgentMessage({ m, fresh, active }: { m: Message; fresh: boolean; active
       className={cx('msg msg--agent', summary && 'thread__summary', fresh && 'is-new')}
     >
       <div className="msg__who">
-        <b>{summary ? 'Summary (by Claude)' : 'Claude'}</b>
+        <b>{summary ? 'Summary (by Claude)' : agent}</b>
         <time dateTime={new Date(m.at).toISOString()}>{clock(m.at)}</time>
         {m.text && <CopyButton label="Copy message" text={() => messageText(m)} />}
       </div>
@@ -184,9 +216,16 @@ export const Thread = memo(function Thread({ item }: { item: ItemView }) {
   const render = (m: Message) => {
     const fresh = now - m.at < FRESH_MS;
     return m.author === 'human' ? (
-      <HumanMessage key={m.id} m={m} fresh={fresh} gone={item.ownerGone === true} />
+      <HumanMessage
+        key={m.id}
+        m={m}
+        fresh={fresh}
+        gone={item.ownerGone === true}
+        omp={isOmp(item)}
+      />
     ) : (
       <AgentMessage
+        agent={agentName(item)}
         key={m.id}
         m={m}
         fresh={fresh}

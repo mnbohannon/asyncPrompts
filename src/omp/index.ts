@@ -5,23 +5,28 @@ import { LIMITS, optionSchema, slugSchema } from '../core/schema.js';
 import { HubClient } from '../hub/client.js';
 import { DECISION_VERSION } from '../hub/decision-channel.js';
 import { BUILD, PROTOCOL_VERSION } from '../hub/protocol.js';
-import { ensureHub } from '../hub/spawn.js';
+import { answers, ensureHub } from '../hub/spawn.js';
 import { branchId, Delivery, startBranch } from './delivery.js';
 import type { Context, Host } from './host.js';
+import { terminal } from './terminal.js';
 
 const question = z.strictObject({
   title: z.string().trim().min(1).max(LIMITS.title),
   background: z.string().trim().min(1).max(LIMITS.background),
   blockedWork: z.string().trim().min(1).max(LIMITS.impact),
-  options: z.array(optionSchema).min(LIMITS.minOptions).max(LIMITS.maxOptions),
+  kind: z.enum(['single_choice', 'multi_choice', 'question']).default('single_choice'),
+  options: z.array(optionSchema).min(LIMITS.minOptions).max(LIMITS.maxOptions).optional(),
+  allowOther: z.boolean().optional(),
+  independentWork: z.string().trim().min(1).max(LIMITS.background).optional(),
   recommendation: z.string().max(LIMITS.recommendation).optional(),
 });
 const action = z
   .strictObject({ id: slugSchema, revision: slugSchema, reply: z.string().trim().min(1) })
   .or(z.strictObject({ id: slugSchema, revision: slugSchema, withdraw: z.literal(true) }));
-const policy = `Use ask_async instead of a blocking question for independent choices. Name exactly what depends on each answer.
-Continue all useful authorized independent work. Stop only when it runs out. Do not poll or ask twice.
-Only an asyncPrompts decision answers the question. Reply to clarifications with question_update.
+const policy = `Use ask_async for decisions instead of blocking the session. Post one card per independent decision.
+Name exactly what waits and identify independent work when available. Continue authorized work until only blocked work remains.
+Do not poll or ask twice. If the hub is unavailable, report the outage and keep dependent work blocked.
+Only an asyncPrompts decision releases its named work. Reply to clarifications with question_update using the card ID and revision.
 Silence, defaults, recommendations and withdrawal are not answers. Keep tool approvals separate.`;
 const supported = (ctx: Context) => ctx.mode === 'tui' && ctx.hasUI && ctx.agent.kind === 'main';
 const deadline = (signal?: AbortSignal) => {
@@ -29,7 +34,12 @@ const deadline = (signal?: AbortSignal) => {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 };
 
-async function open(ctx: Context, delivery: Delivery, life: AbortSignal, disconnected: () => void) {
+async function open(
+  ctx: Context,
+  delivery: Delivery,
+  life: AbortSignal,
+  disconnected: (socket: string) => void,
+) {
   const config = loadConfig(process.env, ctx.cwd);
   const socket = await ensureHub(config.home);
   life.throwIfAborted();
@@ -39,7 +49,7 @@ async function open(ctx: Context, delivery: Delivery, life: AbortSignal, disconn
   life.addEventListener('abort', close, { once: true });
   client.onClose(() => {
     life.removeEventListener('abort', close);
-    disconnected();
+    disconnected(socket);
   });
   client.onEvent(async (event) => {
     life.throwIfAborted();
@@ -78,61 +88,6 @@ async function showInbox(ctx: Context, client: HubClient, force: boolean) {
   if (typeof link === 'string') ctx.ui.notify(link, 'info');
 }
 
-async function terminal(ctx: Context, client: HubClient, delivery: Delivery) {
-  const items = await client.questions(deadline());
-  if (!items.length) return ctx.ui.notify('No open questions.', 'info');
-  const titles = items.map((item, i) => `${i + 1}. ${item.title}`);
-  const title = await ctx.ui.select('asyncPrompts', titles);
-  if (!title) return;
-  const item = items[titles.indexOf(title)];
-  if (!item) return;
-  const revision = item.thread[0]?.id;
-  const options = item.options;
-  if (!revision) throw new Error('This question has no revision.');
-  const uncertain = item.thread.some((m) => m.delivery === 'pushed');
-  if (uncertain || item.resolution.state === 'resolved') {
-    ctx.ui.notify(
-      `Check the conversation for ${item.id} before you act. Delivery is unconfirmed.`,
-      'warning',
-    );
-    return;
-  }
-  if (!options || item.kind !== 'single_choice' || (item.form && item.form.fields.length !== 1)) {
-    ctx.ui.notify('This form needs a client with support for all its fields.', 'warning');
-    return;
-  }
-  const labels = options.map(
-    (o) => `${o.id}: ${o.label}${o.description ? ` - ${o.description}` : ''}`,
-  );
-  const info = [
-    item.title,
-    item.background,
-    item.impact,
-    item.recommendation && `Recommendation: ${item.recommendation}`,
-  ];
-  const choice = await ctx.ui.select(info.filter(Boolean).join('\n'), labels);
-  if (!choice) return;
-  const option = options[labels.indexOf(choice)];
-  if (!option) return;
-  const note = await ctx.ui.input('Optional note (Enter to skip)');
-  if (note === undefined || !(await ctx.ui.confirm('Submit answer?', [choice, note].join('\n'))))
-    return;
-  if (!delivery.current()) throw new Error('This question belongs to a different branch.');
-  await client.decision(
-    {
-      kind: 'submit',
-      itemId: item.id,
-      submission: {
-        revision,
-        clientId: randomUUID(),
-        answers: [{ fieldId: item.form?.fields[0]?.id ?? 'choice', value: option.id }],
-        ...(note && { note }),
-      },
-    },
-    deadline(),
-  );
-}
-
 export default function asyncPrompts(host: Host) {
   let active: { delivery: Delivery; life: AbortController; client: Promise<HubClient> } | undefined;
   function dispose() {
@@ -148,14 +103,38 @@ export default function asyncPrompts(host: Host) {
     const branch = branchId(ctx) ?? startBranch(host);
     const delivery = new Delivery(host, ctx, branch);
     const life = new AbortController();
-    const disconnected = () => {
+    let connected = false;
+    const disconnected = async (socket?: string) => {
       if (active?.life !== life) return;
-      dispose();
-      ctx.ui.notify('asyncPrompts disconnected. Use /questions to reconnect.', 'warning');
+      const resume = connected && delivery.current() && supported(ctx);
+      if (resume && socket) {
+        // A live hub can close a superseded session. Do not seize it back.
+        const live = await answers(socket).catch(() => true);
+        if (active?.life !== life) return;
+        dispose();
+        if (
+          !live &&
+          supported(ctx) &&
+          branchId(ctx) === branch &&
+          ctx.sessionManager.getSessionId() === delivery.route[0]
+        ) {
+          void connect(ctx);
+          return;
+        }
+      } else dispose();
+      ctx.ui.notify(
+        'asyncPrompts disconnected. Work that needs an answer must wait. Use /questions to reconnect.',
+        'warning',
+      );
     };
-    const client = open(ctx, delivery, life.signal, disconnected);
+    const client: Promise<HubClient> = open(ctx, delivery, life.signal, disconnected);
     active = { delivery, life, client };
-    client.catch(disconnected);
+    void client.then(
+      () => {
+        connected = true;
+      },
+      () => disconnected(),
+    );
     return client;
   }
   for (const event of [
@@ -188,16 +167,25 @@ export default function asyncPrompts(host: Host) {
     approval: 'write',
     loadMode: 'essential',
     description:
-      'Post one single-choice decision to asyncPrompts. Give options with consequences and name the blocked work. Returns a pending ID, never an answer. Continue independent work.',
+      'Post one non-blocking decision. Use single_choice (default) or multi_choice with 2 to 20 options and consequences. Set allowOther for a custom choice. Use question without options for free text. Name blockedWork and any independentWork. Returns a pending ID, not an answer.',
     parameters: host.arktype({
       title: 'string',
       background: 'string',
       blockedWork: 'string',
       'recommendation?': 'string',
-      options: [{ id: 'string', label: 'string', 'description?': 'string' }, '[]'],
+      'kind?': "'single_choice' | 'multi_choice' | 'question'",
+      'options?': [{ id: 'string', label: 'string', 'description?': 'string' }, '[]'],
+      'allowOther?': 'boolean',
+      'independentWork?': 'string',
     }),
     async execute(_, input, signal, _update, ctx) {
-      const { options, ...questionData } = question.parse(input);
+      const { kind, options, allowOther, independentWork, ...questionData } = question.parse(input);
+      const freeText = kind === 'question';
+      if (freeText ? options || allowOther !== undefined : !options) {
+        throw new Error(
+          'Only choice cards take options. Supply at least two options for each choice card.',
+        );
+      }
       const client = await connect(ctx);
       const { id, revision } = await client.decision(
         {
@@ -207,27 +195,27 @@ export default function asyncPrompts(host: Host) {
             id: randomUUID(),
             fields: [
               {
-                id: 'choice',
-                kind: 'single_choice',
+                id: freeText ? 'answer' : 'choice',
+                kind: freeText ? 'long_text' : kind,
                 label: questionData.title,
                 required: true,
                 options,
+                allowOther,
               },
             ],
           },
         },
         deadline(signal),
       );
-      try {
-        await showInbox(ctx, client, false);
-      } catch {
-        ctx.ui.notify('Question saved. Use /questions to reconnect to the inbox.', 'warning');
-      }
+      void showInbox(ctx, client, false).catch(() => {
+        if (active?.delivery.current())
+          ctx.ui.notify('Question saved. Use /questions web to open the inbox.', 'warning');
+      });
       return {
         content: [
           {
             type: 'text',
-            text: `Pending ${id}, revision ${revision}. No decision yet. Continue independent work. The user can open /questions.`,
+            text: `Pending ${id}, revision ${revision}. No decision yet. Waiting: ${questionData.blockedWork} Continue independent work${independentWork ? `: ${independentWork}` : ''}. The user can open /questions.`,
           },
         ],
         details: { id, revision, blockedWork: questionData.blockedWork },

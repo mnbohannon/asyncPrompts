@@ -22,6 +22,8 @@ const connected = (p: ProjectSummary) => !p.session.ended;
 function stateOf(p: ProjectSummary): { label: string; tone: string } {
   if (p.unreadable) return { label: 'Can’t read saved cards', tone: 'danger' };
   if (!connected(p)) return { label: 'Session ended', tone: 'ended' };
+  if (p.session.omp)
+    return { label: p.session.omp === 'only' ? 'OMP connected' : 'OMP and Claude', tone: 'live' };
   const reach = reachOf(p.session);
   return { label: REACH_LABEL[reach], tone: reach };
 }
@@ -182,8 +184,7 @@ export function Sidebar({
       <ProjectList projects={projects} selected={selected} client={client} />
       <UsageBox account={account} projects={projects} selected={selected} />
       <p className="sidebar__foot">
-        Each Claude session joins this list when it first posts a card. Ended sessions stay until
-        you remove them.
+        Each project joins this list with its first card. Ended sessions stay until you remove them.
       </p>
     </nav>
   );

@@ -623,7 +623,7 @@ To replace an open form, supply that revision. The hub keeps the old thread with
 The `post`, `clarify`, `reply`, `submit`, `withdraw` and `receipt` commands do not use rendered Markdown.
 The question tools can post, reply or withdraw. They cannot submit an answer.
 
-The browser submits a group of fields to `POST /api/p/:key/items/:id/submissions`.
+The hub accepts typed answers at `POST /api/p/:key/items/:id/submissions`.
 Send `revision`, `clientId`, `answers` and an optional `note`.
 Each answer identifies its field with `fieldId`.
 The value is one option ID, an array of IDs, text or a number.
@@ -631,8 +631,12 @@ Use `other` for a custom choice, `note` for a field note and `optionNotes` for n
 The hub checks the entire group before it saves any answer.
 The first valid submission wins. The same submission with the same client ID returns the original result.
 Use the existing `messages` route with text, revision and client ID for clarification.
-A single-choice card also accepts the existing browser choice payload.
-The OMP tool and terminal currently present single choices only.
+The OMP tool posts one existing card per decision.
+For single or multiple choices, the hub converts the browser choice payload into the same submission as the terminal.
+Text without a choice stays in the discussion.
+For a free-text question, only **Send answer** uses the submissions route.
+The normal reply and its keyboard shortcut never submit a free-text decision.
+The OMP tool does not offer grouped fields, numeric controls or per-option notes.
 
 An OMP route binds a session ID to a marker in its active branch.
 Another session in the same project cannot adopt these cards.

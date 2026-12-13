@@ -1,7 +1,7 @@
 import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'motion/react';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { createClient } from './api/client';
-import type { ItemStatus, ItemView, LiveSession } from './api/types';
+import { agentName, type ItemStatus, type ItemView, isOmp, type LiveSession } from './api/types';
 import { type Blocker, Card, cardLayoutId, ResolvedRow } from './components/Card';
 import { titleText } from './components/CardTitle';
 import { FoldAll } from './components/FoldAll';
@@ -70,6 +70,8 @@ export function App({
   // priority filter only hides cards, it never reorders them.
   const needs = pinnedFirst(all.filter((i) => i.status === 'awaiting_human'));
   const working = pinnedFirst(all.filter((i) => i.status === 'awaiting_agent'));
+  const hasOmp = !!session?.omp || all.some(isOmp);
+  const workingLabel = hasOmp ? 'Waiting for a reply' : 'Claude is working';
   const filter = usePriorityFilter(session?.id);
   const filtering = filter.selected.size > 0;
   // Latched: a card never vanishes on its own when its priority changes.
@@ -177,11 +179,15 @@ export function App({
       const rewritten = !isNew && posts.get(item.id) !== item.thread[0]?.id;
       const title = titleText(item);
       lines.push(
-        `${isNew ? 'Claude asked' : rewritten ? 'Claude rewrote' : 'Claude replied on'}: ${title}`,
+        `${agentName(item)} ${isNew ? 'asked' : rewritten ? 'rewrote' : 'replied on'}: ${title}`,
       );
       if (document.hidden) {
         notify(
-          noticeTitle(isNew ? 'new' : rewritten ? 'rewrote' : 'reply', projectName),
+          noticeTitle(
+            isNew ? 'new' : rewritten ? 'rewrote' : 'reply',
+            projectName,
+            agentName(item),
+          ),
           title,
           `${sessionId}:${item.id}`,
         );
@@ -250,7 +256,10 @@ export function App({
         )}
         {connection === 'ended' && (
           <p className="banner" data-tone="ended" role="alert">
-            asyncPrompts stopped. Ask Claude for a new asyncPrompts link.
+            asyncPrompts stopped.{' '}
+            {hasOmp
+              ? 'Use /questions web in OMP for a new link.'
+              : 'Ask Claude for a new asyncPrompts link.'}
           </p>
         )}
         <div className="sr" aria-live="polite">
@@ -266,13 +275,15 @@ export function App({
             <section className="hero">
               <h1>{heroLine(needs.length)}</h1>
               <p>
-                {heroSub({
-                  total: all.length,
-                  needs: needs.length,
-                  working: working.length,
-                  resolved: resolved.length,
-                  reach: reachOf(session),
-                })}
+                {hasOmp
+                  ? 'Answer in any order. Each OMP decision goes to the session that asked.'
+                  : heroSub({
+                      total: all.length,
+                      needs: needs.length,
+                      working: working.length,
+                      resolved: resolved.length,
+                      reach: reachOf(session),
+                    })}
               </p>
             </section>
 
@@ -312,15 +323,17 @@ export function App({
                     <Empty key="empty-needs" epoch={epoch}>
                       {all.length === 0
                         ? 'Nothing here yet.'
-                        : 'Nothing needs you right now. New questions from Claude land here.'}
+                        : hasOmp
+                          ? 'Nothing needs you right now.'
+                          : 'Nothing needs you right now. New questions from Claude land here.'}
                     </Empty>
                   ),
                   <SectionHead key="head-working" id="sec-working" epoch={epoch}>
-                    <h2>Claude is working</h2>
+                    <h2>{workingLabel}</h2>
                     <Count value={working.length} />
                     {filtering && <Shown count={workingShown.length} />}
                     <span className="sec__rule" />
-                    <FoldAll section="working" label="Claude is working" />
+                    <FoldAll section="working" label={workingLabel} />
                   </SectionHead>,
                   ...workingShown.map((item) => (
                     <Card
@@ -343,7 +356,9 @@ export function App({
                     <Empty key="empty-working" epoch={epoch}>
                       {all.length === 0
                         ? 'Nothing here yet.'
-                        : 'Claude has replied to everything you sent.'}
+                        : hasOmp
+                          ? 'No replies pending.'
+                          : 'Claude has replied to everything you sent.'}
                     </Empty>
                   ),
                 ]}
@@ -412,13 +427,15 @@ export function App({
               </div>
             </LayoutGroup>
           </main>
-          <PromptBar
-            prompts={prompts}
-            cards={all}
-            sessions={sessions}
-            projectName={projectName}
-            client={client}
-          />
+          {session.omp !== 'only' && !(session.ended && hasOmp && !prompts.length) && (
+            <PromptBar
+              prompts={prompts}
+              cards={all}
+              sessions={sessions}
+              projectName={projectName}
+              client={client}
+            />
+          )}
         </SessionContext>
       )}
     </MotionConfig>
