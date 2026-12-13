@@ -8,11 +8,37 @@ Stop scrolling back through chat to find what it asked. With asyncPrompts, each 
 gets its own card: answer at your pace, switch topics freely, and pick up right where
 you left off.
 
-A local web inbox for [Claude Code](https://claude.com/claude-code) (and other MCP clients).
+A local web inbox for OMP, [Claude Code](https://claude.com/claude-code) and other MCP clients.
 
 <img src="https://raw.githubusercontent.com/ankitkumar746/asyncPrompts-media/681dd6555937b5bca697b75f90e2e19fdc417988/topics.gif" alt="Opening one topic and asking Claude to explain, switching to another topic and picking an option, then coming back to find Claude's answer inside the first card and resolving it" width="860" />
 
 </div>
+
+### OMP: non-blocking choices
+
+Build this fork and load its extension in an interactive OMP session.
+You do not need a separate question plugin or MCP server.
+Use Node.js 20.11 or later and OMP 19.5.1.
+
+From the checkout on macOS (zsh) or Linux (bash):
+
+```sh
+npm ci
+npm run build
+omp -e "$PWD/dist/server/omp/index.js"
+```
+
+Ask OMP to use `ask_async` for a single choice and to continue independent work.
+Open `/questions` in OMP to select an answer and add a note, or use `/questions web` for the browser.
+Only a submitted choice counts as a decision.
+Text without a choice asks for more information.
+The inbox does not replace permission prompts.
+
+The browser and terminal use the same local hub.
+If the hub disconnects, use `/questions` to reconnect.
+If the session did not confirm receipt, check the original conversation before you act.
+The extension does not automatically repeat an uncertain submission.
+To disable it, start OMP without the extension.
 
 ### Quick start
 

@@ -610,6 +610,25 @@ Two kinds of process:
 - On stdin close or SIGTERM a thin server exits; closing its socket detaches
   the session in the hub.
 
+### 8.1 OMP decisions
+
+The OMP entry point uses the local hub socket directly.
+The browser and the terminal submit a choice to the same card.
+The first valid choice wins. A text reply without a choice is a clarification.
+Only the operator can submit a choice through the inbox.
+The model can post, clarify or withdraw a question. It cannot submit an answer through the question tools.
+
+An OMP route binds a session ID to a marker in its active branch.
+Another session in the same project cannot adopt these cards.
+Tree navigation starts a new route to prevent a late answer from reaching a different branch.
+The extension restores the current marker when a session resumes.
+
+The hub marks a delivery attempt before it sends the event.
+The extension sends a decision to a busy OMP session at a step boundary or requests a new turn when idle.
+It checks the original branch for the custom message with the matching event ID.
+This receipt confirms a session entry, not that the model acted on the decision.
+If the receipt does not arrive, the hub does not automatically repeat the event.
+
 ## 9. Quality
 
 - **Unit** (vitest): store and resolution protocol, inbox and delivery,

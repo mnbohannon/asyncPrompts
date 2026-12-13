@@ -117,7 +117,8 @@ async function startAndWait(
 function spawnHub(home: string): ChildProcess {
   const log = openSync(join(home, 'hub.log'), 'a', 0o600);
   try {
-    const child = spawn(process.execPath, hubArgs(), {
+    // Inside a compiled OMP extension, process.execPath is OMP itself, not Node.
+    const child = spawn(process.versions.bun ? 'node' : process.execPath, hubArgs(), {
       detached: true,
       stdio: ['ignore', log, log],
       // Not the session's folder: the hub outlives it.

@@ -13,6 +13,11 @@
   "bin": {
     "async-prompts": "dist/server/index.js"
   },
+  "omp": {
+    "extensions": [
+      "./dist/server/omp/index.js"
+    ]
+  },
   "files": [
     "dist"
   ],

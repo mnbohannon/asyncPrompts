@@ -40,6 +40,8 @@ export interface SessionLinkOptions {
   inbox: Inbox;
   activity: AgentActivity;
   transport: SessionTransport;
+  harness?: 'omp' | undefined;
+  persist?: (() => void) | undefined;
   /** Whether the transport can take a push now (default: until dispose). */
   connected?: () => boolean;
   now?: () => number;
@@ -62,6 +64,8 @@ export class SessionLink {
     | undefined;
   readonly #store: SessionStore;
   readonly #connected: () => boolean;
+  readonly #omp: boolean;
+  readonly #persist: () => void;
   /** Pushes in flight: delivery flips to 'pushed' only once the write is done. */
   readonly #inFlight = new Map<string, Promise<void>>();
   readonly #offIdle: () => void;
@@ -77,6 +81,8 @@ export class SessionLink {
     this.activity = options.activity;
     this.transport = options.transport;
     this.#store = options.store;
+    this.#omp = options.harness === 'omp';
+    this.#persist = options.persist ?? (() => {});
     this.#connected = options.connected ?? (() => true);
     this.startedAt = (options.now ?? Date.now)();
     this.lastActiveAt = this.startedAt;
@@ -93,7 +99,7 @@ export class SessionLink {
   /** A human message arrived: push it now if it is on this session's own card and Claude isn't busy. */
   offer(item: Item, message: Message): void {
     if (item.owner !== this.id || !this.inbox.pushEnabled) return;
-    if (!this.activity.canPush) return; // held until idle
+    if (!this.#omp && !this.activity.canPush) return;
     this.#push(item, message);
   }
 
@@ -113,7 +119,7 @@ export class SessionLink {
 
   /** Push every answer still pending on this session's cards (if it may be pushed now). */
   flush(): void {
-    if (!this.inbox.pushEnabled || !this.activity.canPush) return;
+    if (!this.inbox.pushEnabled || (!this.#omp && !this.activity.canPush)) return;
     for (const { item, message } of this.inbox.undelivered()) {
       if (message.delivery === 'pending') this.#push(item, message);
     }
@@ -121,6 +127,31 @@ export class SessionLink {
 
   #push(item: Item, message: Message): void {
     if (this.#disposed || !this.#connected() || this.#inFlight.has(message.id)) return;
+    if (this.#omp) {
+      try {
+        this.#store.setDelivery(new Set([message.id]), 'pushed');
+        this.#persist();
+      } catch (error) {
+        log.warn('could not persist OMP delivery attempt:', error);
+        return;
+      }
+      const content = JSON.stringify({
+        id: item.id,
+        title: item.title,
+        blockedWork: item.impact,
+        message,
+      });
+      const pushing = Promise.resolve()
+        .then(() => this.transport.push(content, {}))
+        .then(() => {
+          this.#store.setDelivery(new Set([message.id]), 'delivered');
+          this.#persist();
+        })
+        .catch((error: unknown) => log.warn('OMP push not confirmed:', error))
+        .finally(() => this.#inFlight.delete(message.id));
+      this.#inFlight.set(message.id, pushing);
+      return;
+    }
     // Only a push known to reach Claude starts a turn. On an unconfirmed
     // channel Claude may be idle and never see it; marking it busy would hold
     // later answers for nothing.

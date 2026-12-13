@@ -14,10 +14,12 @@ import { AgentActivity } from '../core/activity.js';
 import { AttachmentStore } from '../core/attachments.js';
 import { DomainError } from '../core/errors.js';
 import { Inbox } from '../core/inbox.js';
+import { humanReplySchema } from '../core/schema.js';
 import { type HumanReplyResult, SessionStore, statusOf } from '../core/store.js';
 import type {
   AccountUsage,
   DeliveryMode,
+  Item,
   Notice,
   ProjectSummary,
   ProjectUsage,
@@ -58,6 +60,7 @@ export interface Hello {
   roots: string[];
   delivery: DeliveryMode;
   sessionName: string;
+  harness?: 'omp' | undefined;
   allowOpen: boolean;
 }
 
@@ -162,6 +165,7 @@ export class Project {
       this.store.subscribe((event) => {
         if (this.#removed || event.type === 'session') return;
         this.files.scheduleSave(() => this.#saved());
+        if (event.type === 'item' && event.item.owner?.startsWith('omp_')) this.files.flush();
       });
       // Pruned cards (and their images) leave the file too.
       const pruned = this.store.list().length !== (loaded.state?.items.length ?? 0);
@@ -387,6 +391,7 @@ interface Attached {
   link: SessionLink;
   project: Project;
   handlers: ToolHandlers;
+  harness?: 'omp' | undefined;
   /** Record the client's latest MCP roots (attachments may be read from them). */
   setRoots: (roots: string[]) => void;
 }
@@ -658,6 +663,13 @@ export class Hub {
     hello: Hello,
     transport: SessionTransport,
   ): Promise<{ sessionId: string; projectKey: string }> {
+    if (
+      hello.harness === 'omp'
+        ? !/^omp_[0-9a-fA-F]{48}$/.test(hello.sessionId) || hello.delivery !== 'channel'
+        : hello.sessionId.startsWith('omp_')
+    ) {
+      throw new Error('invalid session id or delivery mode for this harness');
+    }
     const web = this.#requireWeb();
     const path = await realpath(hello.roots[0] ?? hello.cwd);
     // Everything below is synchronous: checked once, it holds. A stale hello
@@ -705,6 +717,8 @@ export class Hub {
       inbox,
       activity,
       transport,
+      harness: hello.harness,
+      persist: () => p.files.flush(),
       now: this.#now,
     });
     let roots = hello.roots;
@@ -713,6 +727,7 @@ export class Hub {
       inbox,
       activity,
       sessionId: id,
+      harness: hello.harness,
       claim: makeClaim(store, id, isLive),
       ui: new LinkUi({
         server: async () => web,
@@ -728,6 +743,7 @@ export class Hub {
     const attached: Attached = {
       link,
       project: p,
+      harness: hello.harness,
       handlers,
       setRoots: (r) => {
         roots = r;
@@ -744,6 +760,7 @@ export class Hub {
     p.sessionNamed(hello.sessionName);
     p.refreshSession();
     if (!previous) p.liveChanged(); // a replaced session never stopped being live
+    if (hello.harness === 'omp') link.flush();
     this.#emitHub({ type: 'projects' });
     return { sessionId: id, projectKey: key };
   }
@@ -808,6 +825,31 @@ export class Hub {
       return failure(UNREADABLE_MESSAGE);
     }
     attached.setRoots(roots);
+    if (attached.harness === 'omp') {
+      if (!['ask', 'reply', 'ui_link'].includes(name))
+        return failure('This tool is not available for OMP.');
+      if (name === 'ask') {
+        const input = args as { items?: unknown } | null;
+        if (
+          !Array.isArray(input?.items) ||
+          input.items.some(
+            (item: { kind?: unknown; allow_other?: unknown }) =>
+              item?.kind !== 'single_choice' || item.allow_other === true,
+          )
+        ) {
+          return failure('OMP supports single-choice questions without other answers only.');
+        }
+      }
+      if (name === 'reply' && (args as { update?: unknown } | null)?.update !== undefined) {
+        return failure('OMP questions cannot be changed.');
+      }
+      if (name === 'reply') {
+        const itemId = (args as { item_id?: unknown } | null)?.item_id;
+        if (typeof itemId !== 'string' || attached.project.store.get(itemId)?.owner !== sessionId) {
+          return failure('This question belongs to another session.');
+        }
+      }
+    }
     attached.link.lastActiveAt = this.#now();
     const parsed = z.object(TOOL_DEFS[name].inputSchema).safeParse(args ?? {});
     if (!parsed.success) return failure(z.prettifyError(parsed.error));
@@ -815,7 +857,59 @@ export class Hub {
       a: unknown,
       s: AbortSignal,
     ) => Promise<CallToolResult>;
-    return handler(parsed.data, signal);
+    const result = await handler(parsed.data, signal);
+    if (attached.harness === 'omp' && !result.isError) attached.project.files.flush();
+    return result;
+  }
+
+  questions(sessionId: string): Item[] {
+    const attached = this.#ompSession(sessionId);
+    return attached.project.store
+      .list()
+      .filter(
+        (item) =>
+          item.owner === sessionId &&
+          (item.resolution.state === 'open' ||
+            item.thread.some((message) => message.delivery && message.delivery !== 'delivered')),
+      );
+  }
+
+  answer(
+    sessionId: string,
+    itemId: string,
+    revision: string,
+    choice: string,
+    note: string,
+    clientId: string,
+  ): void {
+    const attached = this.#ompSession(sessionId);
+    const item = attached.project.store.get(itemId);
+    if (!item || item.owner !== sessionId || item.kind !== 'single_choice') {
+      throw new DomainError('not_found', 'No owned question with that id.');
+    }
+    attached.project.store.humanReply(
+      itemId,
+      humanReplySchema.parse({
+        revision,
+        choices: [choice],
+        text: note,
+        clientId,
+      }),
+    );
+    attached.project.files.flush();
+  }
+
+  withdraw(sessionId: string, itemId: string): void {
+    const attached = this.#ompSession(sessionId);
+    attached.project.store.withdraw(itemId, sessionId);
+    attached.project.files.flush();
+  }
+
+  #ompSession(sessionId: string): Attached {
+    const attached = this.#sessions.get(sessionId);
+    if (attached?.harness !== 'omp') throw new Error('not an OMP session');
+    if (attached.project.unreadable) throw new Error(UNREADABLE_MESSAGE);
+    return attached;
   }
 
   /**

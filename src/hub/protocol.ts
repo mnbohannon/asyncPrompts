@@ -73,6 +73,7 @@ export const helloSchema = z.object({
   roots: z.array(z.string()),
   delivery: z.enum(['auto', 'channel', 'poll']),
   sessionName: z.string(),
+  harness: z.literal('omp').optional(),
   allowOpen: z.boolean(),
 }) satisfies z.ZodType<Hello>;
 
@@ -85,6 +86,17 @@ const thinMessage = z.discriminatedUnion('t', [
     args: z.unknown(),
     roots: z.array(z.string()),
   }),
+  z.object({ t: z.literal('questions'), id }),
+  z.object({
+    t: z.literal('answer'),
+    id,
+    itemId: z.string(),
+    revision: z.string(),
+    choice: z.string(),
+    note: z.string(),
+    clientId: z.string(),
+  }),
+  z.object({ t: z.literal('withdraw'), id, itemId: z.string() }),
   z.object({ t: z.literal('cancel'), id }),
   z.object({ t: z.literal('pushed'), pushId: id, ok: z.boolean() }),
   z.object({
