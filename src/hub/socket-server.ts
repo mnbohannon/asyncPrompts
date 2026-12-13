@@ -164,6 +164,11 @@ class Connection {
       case 'call':
         this.#call(message);
         break;
+      case 'questions':
+      case 'answer':
+      case 'withdraw':
+        this.#decision(message);
+        break;
       case 'cancel':
         this.#calls.get(message.id)?.abort();
         break;
@@ -238,7 +243,7 @@ class Connection {
         return;
       }
       this.#sessionId = attached.sessionId;
-      this.#reply(id, attached);
+      this.#reply(id, hello.data.harness === 'omp' ? { ...attached, harness: 'omp' } : attached);
     } catch (error) {
       // Gone before it attached: nobody to answer, nothing to log.
       if (!(error instanceof AttachAbandoned)) this.#internal(id, 'attach failed', error);
@@ -268,6 +273,38 @@ class Connection {
       )
       .catch((error: unknown) => this.#drop('a call failed', error))
       .finally(() => this.#calls.delete(id));
+  }
+
+  #decision(message: Extract<ThinMessage, { t: 'questions' | 'answer' | 'withdraw' }>): void {
+    const sessionId = this.#sessionId;
+    if (sessionId === undefined) {
+      this.#fail(message.id, 'protocol', 'request before hello');
+      return;
+    }
+    try {
+      switch (message.t) {
+        case 'questions':
+          this.#reply(message.id, this.#hub.questions(sessionId));
+          break;
+        case 'answer':
+          this.#hub.answer(
+            sessionId,
+            message.itemId,
+            message.revision,
+            message.choice,
+            message.note,
+            message.clientId,
+          );
+          this.#reply(message.id, null);
+          break;
+        case 'withdraw':
+          this.#hub.withdraw(sessionId, message.itemId);
+          this.#reply(message.id, null);
+          break;
+      }
+    } catch (error) {
+      this.#internal(message.id, `${message.t} failed`, error);
+    }
   }
 
   #result(id: number, result: CallToolResult): void {

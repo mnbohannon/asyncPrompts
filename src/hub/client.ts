@@ -5,6 +5,7 @@
 import { createConnection, type Socket } from 'node:net';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import type { Item } from '../core/types.js';
 import type { ToolName } from '../mcp/tools.js';
 import type { Hello } from './hub.js';
 import {
@@ -39,7 +40,11 @@ export class HubError extends Error {
 /** Delivers one push; resolving tells the hub it was delivered, rejecting that it wasn't. */
 export type PushHandler = (content: string, meta: Record<string, string>) => Promise<void>;
 
-const attachedSchema = z.object({ sessionId: z.string(), projectKey: z.string() });
+const attachedSchema = z.object({
+  sessionId: z.string(),
+  projectKey: z.string(),
+  harness: z.literal('omp').optional(),
+});
 
 interface Pending {
   resolve: (result: unknown) => void;
@@ -90,6 +95,10 @@ export class HubClient {
       this.#socket?.destroy();
       throw new HubError('protocol', 'the hub sent a malformed hello reply');
     }
+    if (h.harness !== result.data.harness || h.sessionId !== result.data.sessionId) {
+      this.close();
+      throw new HubError('protocol', 'The hub did not confirm this session and harness.');
+    }
     return result.data;
   }
 
@@ -101,6 +110,25 @@ export class HubClient {
     signal: AbortSignal,
   ): Promise<CallToolResult> {
     return (await this.#request({ t: 'call', name, args, roots }, signal)) as CallToolResult;
+  }
+
+  async questions(signal: AbortSignal): Promise<Item[]> {
+    return (await this.#request({ t: 'questions' }, signal)) as Item[];
+  }
+
+  async answer(
+    id: string,
+    revision: string,
+    choice: string,
+    note: string,
+    clientId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await this.#request({ t: 'answer', itemId: id, revision, choice, note, clientId }, signal);
+  }
+
+  async withdraw(id: string, signal: AbortSignal): Promise<void> {
+    await this.#request({ t: 'withdraw', itemId: id }, signal);
   }
 
   /** Who delivers the hub's pushes (one handler; a later call replaces it). Set it before hello. */

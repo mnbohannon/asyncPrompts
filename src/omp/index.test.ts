@@ -1,0 +1,199 @@
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { Hub } from '../hub/hub.js';
+import { projectKey } from '../hub/persist.js';
+import { serveHub } from '../hub/socket-server.js';
+import { Delivery, startBranch } from './delivery.js';
+import type { Context, Entry, Host } from './host.js';
+import asyncPrompts from './index.js';
+
+const question = {
+  title: 'Which shape?',
+  background: 'The preview needs a shape.',
+  blockedWork: 'Draw the preview.',
+  options: [
+    { id: 'circle', label: 'Round' },
+    { id: 'square', label: 'Square' },
+  ],
+  recommendation: 'Square fits the grid.',
+};
+
+// Exercise the real hub and socket. Control only the OMP lifecycle and operator input.
+function interactive(cwd: string, entries: Entry[] = []) {
+  const tools = new Map<string, Parameters<Host['registerTool']>[0]>();
+  const handlers = new Map<string, (event: unknown, ctx: Context) => void>();
+  let command: Parameters<Host['registerCommand']>[1];
+  let session = 'original';
+  const ctx: Context = {
+    cwd,
+    mode: 'tui',
+    hasUI: true,
+    agent: { kind: 'main' },
+    isIdle: () => true,
+    sessionManager: { getBranch: () => entries, getSessionId: () => session },
+    ui: {
+      select: async (_, labels) => labels[0],
+      input: async () => 'Keep this note.',
+      confirm: async () => true,
+      notify: vi.fn(),
+    },
+  };
+  const sendMessage = vi.fn<Host['sendMessage']>((payload) => {
+    entries.push({ type: 'custom_message', ...payload });
+  });
+  const host: Host = {
+    arktype: (schema) => schema,
+    registerTool: (tool) => tools.set(tool.name, tool),
+    registerCommand: (_, value) => {
+      command = value;
+    },
+    on: (name, fn) => {
+      handlers.set(name, fn as (event: unknown, ctx: Context) => void);
+    },
+    appendEntry: (customType, data) => {
+      entries.push({ type: 'custom', customType, data });
+    },
+    sendMessage,
+  };
+  asyncPrompts(host);
+  const emit = (type: string) => handlers.get(type)?.({ type }, ctx);
+  const run = (name: string, input: unknown) =>
+    tools.get(name)!.execute('test', input, undefined, undefined, ctx);
+  return {
+    ctx,
+    host,
+    emit,
+    run,
+    sendMessage,
+    entries,
+    answer: () => command.handler('', ctx),
+    switchTo: (id: string) => {
+      session = id;
+      emit('session_switch');
+    },
+  };
+}
+
+let home: string;
+let hub: Hub;
+let stop: () => Promise<void>;
+let agent = interactive('');
+beforeEach(async () => {
+  home = realpathSync(mkdtempSync(join(tmpdir(), 'ap-o-')));
+  vi.stubEnv('ASYNC_PROMPTS_HOME', home);
+  vi.stubEnv('ASYNC_PROMPTS_OPEN', '0');
+  hub = new Hub({ home, port: 0, webRoot: undefined });
+  await hub.start();
+  stop = await serveHub(hub, join(home, 'hub.sock'));
+  agent = interactive(home);
+});
+afterEach(async () => {
+  agent.emit('session_shutdown');
+  await stop();
+  await hub.close();
+  vi.unstubAllEnvs();
+  vi.useRealTimers();
+  rmSync(home, { recursive: true, force: true });
+});
+
+async function post() {
+  const posted = await agent.run('ask_async', question);
+  expect(posted.content[0]?.text).not.toContain('#code=');
+  const { id } = posted.details;
+  const store = hub.project(projectKey(home))!.store;
+  expect(store.get(id)?.title).toBe(question.title);
+  return { id, store };
+}
+
+it('returns before a decision, rejects model answers and accepts an explicit terminal choice and note', async () => {
+  const { id, store } = await post();
+  await expect(agent.run('question_update', { id, answer: 'square' })).rejects.toThrow();
+  await expect(agent.run('ask_async', { ...question, op: 'answer', id })).rejects.toThrow();
+  expect(store.get(id)?.thread).toHaveLength(1);
+  agent.ctx.ui.confirm = async () => false;
+  await agent.answer();
+  expect(store.get(id)?.thread).toHaveLength(1);
+  agent.ctx.ui.confirm = async () => true;
+  await agent.answer();
+  await vi.waitFor(() => expect(store.get(id)?.thread.at(-1)?.delivery).toBe('delivered'));
+  expect(agent.sendMessage).toHaveBeenCalledWith(
+    expect.objectContaining({
+      details: expect.objectContaining({
+        id,
+        choice: { id: 'circle', label: 'Round' },
+        text: 'Keep this note.',
+      }),
+    }),
+    { triggerTurn: true },
+  );
+});
+
+it('keeps a clarification open and treats withdrawal as no decision', async () => {
+  const { id, store } = await post();
+  agent.ctx.isIdle = () => false;
+  store.humanReply(id, { text: 'Why a square?' });
+  await vi.waitFor(() =>
+    expect(agent.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining('not a decision') }),
+      { deliverAs: 'aside' },
+    ),
+  );
+  await agent.run('question_update', { id, reply: 'It aligns to the grid.' });
+  expect(store.get(id)?.thread.at(-1)?.text).toBe('It aligns to the grid.');
+  await agent.run('question_update', { id, withdraw: true });
+  expect(() => store.humanReply(id, { choices: ['circle'] })).toThrow();
+  expect(agent.sendMessage).toHaveBeenCalledTimes(1);
+});
+
+it('keeps an offline answer with the original session, including after extension restart', async () => {
+  const { id, store } = await post();
+  const original = agent.entries.slice();
+  agent.switchTo('second');
+  await agent.answer();
+  expect(agent.ctx.ui.notify).toHaveBeenCalledWith('No open questions.', 'info');
+  store.humanReply(id, { choices: ['square'] });
+  agent.emit('session_shutdown');
+  expect(agent.sendMessage).not.toHaveBeenCalled();
+  agent = interactive(home, original);
+  agent.emit('session_start');
+  await vi.waitFor(() => expect(store.get(id)?.thread.at(-1)?.delivery).toBe('delivered'));
+  expect(agent.sendMessage).toHaveBeenCalledTimes(1);
+});
+
+it('does not submit a decision from a different branch or an obsolete terminal dialog', async () => {
+  const { id, store } = await post();
+  agent.ctx.ui.confirm = async () => {
+    agent.emit('session_tree');
+    return true;
+  };
+  await expect(agent.answer()).rejects.toThrow();
+  await agent.answer();
+  expect(agent.ctx.ui.notify).toHaveBeenCalledWith('No open questions.', 'info');
+  expect(store.get(id)?.thread).toHaveLength(1);
+});
+
+it('requires a matching journal event, not a send call, and respects an explicit stop', async () => {
+  vi.useFakeTimers();
+  const token = startBranch(agent.host);
+  const delivery = new Delivery(agent.host, agent.ctx, token);
+  agent.entries.push({ type: 'message', message: { role: 'assistant', stopReason: 'aborted' } });
+  agent.sendMessage.mockReset();
+  agent.sendMessage.mockImplementation(() => undefined);
+  const reply = JSON.stringify({
+    id: 'item',
+    title: 'Pick',
+    blockedWork: 'Draw',
+    message: { id: 'event', author: 'human', event: 'reply', choices: [{ id: 'a', label: 'A' }] },
+  });
+  const missing = expect(delivery.accept(reply)).rejects.toThrow('No OMP receipt');
+  expect(agent.sendMessage.mock.calls[0]?.[1]).toEqual({ triggerTurn: false });
+  await vi.advanceTimersByTimeAsync(15000);
+  await missing;
+  agent.entries.push({ type: 'custom_message', ...agent.sendMessage.mock.calls[0]![0] });
+  await delivery.accept(reply);
+  expect(agent.sendMessage).toHaveBeenCalledTimes(1);
+  startBranch(agent.host);
+  await expect(delivery.accept(reply)).rejects.toThrow('Inactive OMP branch');
+});

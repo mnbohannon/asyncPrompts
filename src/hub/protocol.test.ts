@@ -569,6 +569,199 @@ describe('socket protocol', () => {
     expect(r.lines).toEqual([]); // one-shot, no reply
   });
 
+  it('shares OMP decisions between native and browser answers, with one winner', async () => {
+    await serve();
+    const c = await client();
+    const pushes: unknown[] = [];
+    c.onPush(async (content) => {
+      pushes.push(JSON.parse(content));
+    });
+    const sessionId = `omp_${'a'.repeat(48)}`;
+    const { projectKey: key } = await c.hello(
+      hello({ sessionId, harness: 'omp', delivery: 'channel' }),
+    );
+    const question = {
+      items: [
+        {
+          id: 'decision-1',
+          kind: 'single_choice',
+          title: 'Choose a database',
+          background: 'A database is needed.',
+          impact: 'This unblocks storage.',
+          options: [
+            { id: 'one', label: 'One' },
+            { id: 'two', label: 'Two' },
+          ],
+          recommendation: 'One is simpler.',
+          priority: 'P2',
+          priority_reason: 'Needed soon.',
+        },
+      ],
+    };
+    expect((await c.call('ask', question, [folder], signal())).isError).toBeFalsy();
+    expect((await c.call('ask', question, [folder], signal())).isError).toBe(true);
+    const store = hub.project(key)!.store;
+    const revision = (await c.questions(signal()))[0]!.thread[0]!.id;
+    store.humanReply('decision-1', { text: 'Please explain.', clientId: 'browser-clarify' });
+    await until(() => pushes.length === 1);
+    expect(pushes[0]).toMatchObject({
+      id: 'decision-1',
+      blockedWork: 'This unblocks storage.',
+      message: { text: 'Please explain.' },
+    });
+    await c.answer('decision-1', revision, 'two', 'A note', 'terminal-answer', signal());
+    await until(() => pushes.length === 2);
+    expect(pushes[1]).toMatchObject({
+      message: { text: 'A note', choices: [{ id: 'two', label: 'Two' }] },
+    });
+    expect(() => store.humanReply('decision-1', { choices: ['one'], revision })).toThrow();
+    await expect(
+      c.answer('decision-1', revision, 'two', 'A note', 'terminal-answer', signal()),
+    ).resolves.toBeUndefined();
+    await until(() => store.get('decision-1')!.thread.at(-1)!.delivery === 'delivered');
+    expect(await c.questions(signal())).toEqual([]);
+  });
+
+  it('keeps uncertain pushes visible without retry and protects offline OMP cards', async () => {
+    await serve();
+    const c = await client();
+    let pushes = 0;
+    c.onPush(async () => {
+      pushes++;
+      throw new Error('receipt unknown');
+    });
+    const sessionId = `omp_${'b'.repeat(48)}`;
+    const { projectKey: key } = await c.hello(
+      hello({ sessionId, harness: 'omp', delivery: 'channel' }),
+    );
+    const question = {
+      items: [
+        {
+          id: 'decision-2',
+          kind: 'single_choice',
+          title: 'Choose',
+          background: 'Choose one option.',
+          options: [
+            { id: 'a', label: 'A' },
+            { id: 'b', label: 'B' },
+          ],
+          priority: 'P2',
+          priority_reason: 'Needed soon.',
+        },
+      ],
+    };
+    await c.call('ask', question, [folder], signal());
+    const store = hub.project(key)!.store;
+    const revision = store.get('decision-2')!.thread[0]!.id;
+    await c.answer('decision-2', revision, 'a', '', 'first', signal());
+    await until(() => pushes === 1);
+    c.close();
+    const other = await client();
+    await other.hello(hello({ delivery: 'poll' }));
+    expect(textOf(await other.call('get_updates', {}, [folder], signal()))).not.toContain(
+      'decision-2',
+    );
+    expect(
+      (await other.call('reply', { item_id: 'decision-2', text: 'take over' }, [folder], signal()))
+        .isError,
+    ).toBe(true);
+    const again = await client();
+    again.onPush(async () => {
+      pushes++;
+    });
+    await again.hello(hello({ sessionId, harness: 'omp', delivery: 'channel' }));
+    expect((await again.questions(signal()))[0]?.thread.at(-1)?.delivery).toBe('pushed');
+    expect(pushes).toBe(1);
+    expect(store.clearResolved()).not.toContain('decision-2');
+  });
+
+  it('persists an offline browser answer and delivers it when its owner returns', async () => {
+    await serve();
+    const c = await client();
+    const sessionId = `omp_${'d'.repeat(48)}`;
+    const { projectKey: key } = await c.hello(
+      hello({ sessionId, harness: 'omp', delivery: 'channel' }),
+    );
+    await c.call(
+      'ask',
+      {
+        items: [
+          {
+            id: 'offline',
+            kind: 'single_choice',
+            title: 'Choose',
+            background: 'Choose one.',
+            options: [
+              { id: 'a', label: 'A' },
+              { id: 'b', label: 'B' },
+            ],
+            priority: 'P2',
+            priority_reason: 'Needed soon.',
+          },
+        ],
+      },
+      [folder],
+      signal(),
+    );
+    const project = hub.project(key)!;
+    c.close();
+    await until(() => project.sessions.size === 0);
+    project.store.humanReply('offline', {
+      choices: ['b'],
+      text: 'Offline note',
+      clientId: 'offline-answer',
+    });
+    expect(project.files.load().state?.items[0]?.thread.at(-1)?.delivery).toBe('pending');
+    const received: unknown[] = [];
+    const again = await client();
+    again.onPush(async (content) => {
+      received.push(JSON.parse(content));
+    });
+    await again.hello(hello({ sessionId, harness: 'omp', delivery: 'channel' }));
+    await until(() => received.length === 1);
+    expect(received[0]).toMatchObject({
+      id: 'offline',
+      message: { choices: [{ id: 'b' }], text: 'Offline note' },
+    });
+    await until(() => project.store.get('offline')!.thread.at(-1)!.delivery === 'delivered');
+  });
+
+  it('rejects reserved identities and withdraws only open owned questions', async () => {
+    await serve();
+    const invalid = await client();
+    await expect(invalid.hello(hello({ sessionId: `omp_${'c'.repeat(48)}` }))).rejects.toThrow();
+    const c = await client();
+    await c.hello(
+      hello({ sessionId: `omp_${'c'.repeat(48)}`, harness: 'omp', delivery: 'channel' }),
+    );
+    await c.call(
+      'ask',
+      {
+        items: [
+          {
+            id: 'withdraw-me',
+            kind: 'single_choice',
+            title: 'Choose',
+            background: 'Choose one.',
+            options: [
+              { id: 'a', label: 'A' },
+              { id: 'b', label: 'B' },
+            ],
+            priority: 'P2',
+            priority_reason: 'Needed soon.',
+          },
+        ],
+      },
+      [folder],
+      signal(),
+    );
+    const revision = (await c.questions(signal()))[0]!.thread[0]!.id;
+    await c.withdraw('withdraw-me', signal());
+    await expect(c.answer('withdraw-me', revision, 'a', '', 'later', signal())).rejects.toThrow();
+    await expect(c.withdraw('withdraw-me', signal())).rejects.toThrow();
+    expect(await c.questions(signal())).toEqual([]);
+  });
+
   it('a stale socket is replaced; a live hub keeps its socket', async () => {
     // A process that dies with kill -9 leaves its socket file behind.
     const child = spawn(process.execPath, [

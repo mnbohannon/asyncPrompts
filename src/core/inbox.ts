@@ -109,7 +109,10 @@ export class Inbox {
   /** Undelivered messages on cards whose owner is no longer live, oldest first. */
   orphans(): InboxEntry[] {
     return this.#undeliveredWhere(
-      (item) => item.owner !== this.#sessionId && !this.#isLive(item.owner),
+      (item) =>
+        item.owner !== this.#sessionId &&
+        !item.owner?.startsWith('omp_') &&
+        !this.#isLive(item.owner),
     );
   }
 

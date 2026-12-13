@@ -167,6 +167,9 @@ export class SessionStore {
         throw new DomainError('invalid', 'Only the human starts a "prompt" card.');
       }
       const existing = this.#items.get(input.id);
+      if (existing && (owner?.startsWith('omp_') || existing.owner?.startsWith('omp_'))) {
+        throw new DomainError('conflict', `Item "${input.id}" cannot be replaced.`);
+      }
       if (existing && !replaceable(existing)) {
         throw new DomainError(
           'conflict',
@@ -285,6 +288,9 @@ export class SessionStore {
   /** Hand a card to another session. Page-only: no thread message. */
   setOwner(itemId: string, owner: string): Item {
     const item = this.#require(itemId);
+    if (item.owner?.startsWith('omp_') && item.owner !== owner) {
+      throw new DomainError('conflict', `Item "${itemId}" belongs to an OMP session.`);
+    }
     item.owner = owner;
     return this.#commit(item);
   }
@@ -348,7 +354,15 @@ export class SessionStore {
         `The options of "${item.id}" changed since you loaded them. Review and choose again.`,
       );
     }
+    if (item.owner?.startsWith('omp_') && (input.verdict || input.other)) {
+      throw new DomainError('invalid', 'Choose an option or send a clarification.');
+    }
     const choices = this.#resolveChoices(item, input);
+    if (item.owner?.startsWith('omp_') && choices?.length) {
+      item.resolution = { state: 'resolved', at: this.#now() };
+      item.work = undefined;
+      item.pinned = undefined;
+    }
     if (input.verdict && !VERDICTS_BY_KIND[item.kind].includes(input.verdict)) {
       throw new DomainError('invalid', `Verdict "${input.verdict}" is not valid for ${item.kind}.`);
     }
@@ -418,6 +432,25 @@ export class SessionStore {
       text: input.text,
       ...(input.clientId ? { clientId: input.clientId } : {}),
     });
+  }
+
+  withdraw(itemId: string, owner: string): Item {
+    const item = this.#require(itemId);
+    if (item.owner !== owner || !owner.startsWith('omp_')) {
+      throw new DomainError('conflict', 'This question belongs to another session.');
+    }
+    if (item.resolution.state !== 'open') {
+      throw new DomainError('invalid_state', 'This question is no longer open.');
+    }
+    item.resolution = { state: 'resolved', summary: 'Withdrawn', at: this.#now() };
+    item.work = undefined;
+    item.pinned = undefined;
+    const message = this.#append(item, {
+      author: 'agent',
+      event: 'resolve_accept',
+      text: 'Withdrawn',
+    });
+    return this.#commit(item, message);
   }
 
   // ── summarizing a card ─────────────────────────────────────────────────
@@ -515,7 +548,12 @@ export class SessionStore {
    * images no remaining card uses. Returns the removed ids.
    */
   clearResolved(): string[] {
-    const gone = [...this.#items.values()].filter((i) => i.resolution.state === 'resolved');
+    const gone = [...this.#items.values()].filter(
+      (i) =>
+        i.resolution.state === 'resolved' &&
+        (!i.owner?.startsWith('omp_') ||
+          !i.thread.some((m) => m.delivery && m.delivery !== 'delivered')),
+    );
     if (gone.length === 0) return [];
     for (const item of gone) this.#items.delete(item.id);
     const refs = (items: Iterable<Item>) =>
@@ -541,6 +579,9 @@ export class SessionStore {
     options: { summary?: string | undefined; clientId?: string | undefined } = {},
   ): Item {
     const item = this.#require(itemId);
+    if (item.owner?.startsWith('omp_')) {
+      throw new DomainError('invalid_state', 'OMP questions cannot use the resolution protocol.');
+    }
     const { clientId } = options;
     if (clientId && item.thread.some((m) => m.clientId === clientId)) return clone(item);
     const summary = options.summary || undefined;
