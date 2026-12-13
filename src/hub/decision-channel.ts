@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { formSchema, submissionSchema } from '../core/decisions.js';
 import { DomainError } from '../core/errors.js';
-import { LIMITS, slugSchema } from '../core/schema.js';
+import { LIMITS, optionIdSchema, slugSchema } from '../core/schema.js';
 import type { SessionStore } from '../core/store.js';
 import type { Item, Message } from '../core/types.js';
 
@@ -45,7 +45,7 @@ const envelope = {
   title: z.string(),
   blockedWork: z.string(),
 };
-const choice = z.object({ id: slugSchema, label: z.string() });
+const choice = z.object({ id: optionIdSchema, label: z.string() });
 export const eventSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('clarification'), ...envelope, text }),
   z.strictObject({

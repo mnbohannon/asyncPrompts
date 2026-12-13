@@ -8,7 +8,7 @@
  */
 import { z } from 'zod';
 import { DomainError } from './errors.js';
-import { LIMITS, slugSchema } from './schema.js';
+import { LIMITS, optionIdSchema, slugSchema } from './schema.js';
 import type { ChoiceRef, Item, Message } from './types.js';
 
 export const FORM_LIMITS = {
@@ -44,7 +44,7 @@ export type FieldKind = (typeof FIELD_KINDS)[number];
 const isChoiceKind = (kind: FieldKind) => kind === 'single_choice' || kind === 'multi_choice';
 
 const fieldOptionSchema = z.strictObject({
-  id: slugSchema,
+  id: optionIdSchema,
   label: z.string().trim().min(1).max(LIMITS.optionLabel),
   description: z.string().max(LIMITS.optionDescription).optional(),
 });
@@ -162,7 +162,7 @@ const answerSchema = z.strictObject({
   other: z.string().optional(),
   note: z.string().optional(),
   /** Notes on options of this field, by option id. */
-  optionNotes: z.record(slugSchema, z.string()).optional(),
+  optionNotes: z.record(optionIdSchema, z.string()).optional(),
 });
 export type Answer = z.infer<typeof answerSchema>;
 
