@@ -186,3 +186,25 @@ It does not show that an unscripted model always chooses `ask_async`.
 | An old browser tab                                                                             | `e2e/omp.spec.ts`: "a browser submission that a terminal answer overtakes is refused, and the terminal answer stays" and "a revised card invalidates a draft and a terminal decision closes the open browser card". `e2e/hub.spec.ts`: "an open tab after a hub restart shows the gate asking for a new link".                                          |
 | A terminal answer and a later browser answer                                                   | `src/omp/index.test.ts`: "refuses a browser submission after a terminal answer and keeps the terminal answer".                                                                                                                                                                                                                                          |
 | A busy session                                                                                 | `src/omp/index.test.ts`: "delivers a decision to a busy session beside the current turn".                                                                                                                                                                                                                                                               |
+
+## Checks in this fork
+
+This fork has no CI.
+GitHub Actions is off in the repository settings, so `.github/workflows/ci.yml` does not run.
+The README and the pull request template come from upstream and say that GitHub Actions runs `npm run ci`.
+That is not true for this fork.
+
+The `pre-push` hook runs `npm run ci` on your computer before each push.
+Do not push with `--no-verify` unless you record the reason in the pull request.
+Run `npm run acceptance:omp` before a merge that changes the OMP extension.
+
+### Decision: no CI for this fork
+
+Mat decided this on 2026-12-13.
+The agent turned off GitHub Actions in the repository settings on the same day.
+
+- Reason: Mat does not want CI for this fork.
+  The `pre-push` hook already runs the full check on the computer that pushes.
+- `ci.yml` stays in the fork.
+  If the fork deletes it, each upstream merge can get a conflict.
+- Revisit if other people send pull requests to the fork, or if a change gets to `main` without the full local check.
