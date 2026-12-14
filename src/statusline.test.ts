@@ -25,19 +25,19 @@ const STATUS = {
 };
 
 describe('usageFrom', () => {
-  it('takes context, cost and the plan windows (resets in ms)', () => {
+  it('takes the model, cost and the plan windows (resets in ms)', () => {
     expect(usageFrom(STATUS)).toEqual({
-      contextPct: 74.4,
+      model: 'Opus 5.5',
       costUsd: 4.82,
       fiveHour: { usedPct: 82, resetsAt: 1_800_000_000_000 },
       sevenDay: { usedPct: 31, resetsAt: 1_800_300_000_000 },
     });
   });
 
-  it('keeps a null context (early in a session) and the gateway spend limit', () => {
+  it('falls back to the model id, and keeps the gateway spend limit', () => {
     expect(
       usageFrom({
-        context_window: { used_percentage: null },
+        model: { id: 'claude-sonnet-5-5' },
         rate_limits: {
           spend_limit: {
             used_percentage: 28,
@@ -49,7 +49,7 @@ describe('usageFrom', () => {
         },
       }),
     ).toEqual({
-      contextPct: null,
+      model: 'claude-sonnet-5-5',
       spend: {
         usedPct: 28,
         resetsAt: 1_800_000_000_000,

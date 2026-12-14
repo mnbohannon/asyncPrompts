@@ -293,8 +293,8 @@ export interface LimitWindow {
 
 /** What one status line update says (see src/statusline.ts). */
 export interface UsageReport {
-  /** Of the auto-compact window, 0–100; null early in a session. */
-  contextPct?: number | null | undefined;
+  /** The session's model, as Claude Code names it ("Opus 5.5"). */
+  model?: string | undefined;
   /** Client-side, list-price estimate for the session. */
   costUsd?: number | undefined;
   fiveHour?: LimitWindow | undefined;
@@ -303,10 +303,10 @@ export interface UsageReport {
   spend?: (LimitWindow & { usedUsd: number; limitUsd: number; period: string }) | undefined;
 }
 
-/** A project row's usage: each live session's context, and their cost summed. */
+/** A project row's usage: each live session's model and cost, and the cost summed. */
 export interface ProjectUsage {
-  /** Context used per session (0–100), in attach order; sessions without one are left out. */
-  context: number[];
+  /** One per live session that reported, in attach order. */
+  sessions: { model?: string; costUsd?: number }[];
   costUsd: number;
   /** Epoch ms of the latest report. */
   at: number;

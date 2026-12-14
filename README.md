@@ -10,7 +10,7 @@ you left off.
 
 A local web inbox for OMP, [Claude Code](https://claude.com/claude-code) and other MCP clients.
 
-<img src="https://raw.githubusercontent.com/ankitkumar746/asyncPrompts-media/681dd6555937b5bca697b75f90e2e19fdc417988/topics.gif" alt="Opening one topic and asking Claude to explain, switching to another topic and picking an option, then coming back to find Claude's answer inside the first card and resolving it" width="860" />
+<img src="https://raw.githubusercontent.com/ankitkumar746/media/de5c5d8b51ede2d2e3bbdf4c8c4d7a4f7723d794/asyncPrompts/gif/topics.gif" alt="Opening one topic and asking Claude to explain, switching to another topic and picking an option, then coming back to find Claude's answer inside the first card and resolving it" width="860" />
 
 </div>
 
@@ -109,17 +109,20 @@ check, all at once. In the chat they share one scroll:
 
 ### Every project on one page
 
-<img src="https://raw.githubusercontent.com/ankitkumar746/asyncPrompts-media/681dd6555937b5bca697b75f90e2e19fdc417988/projects.gif" alt="Switching between three projects in the sidebar, collapsing it to a strip, and switching between light and dark themes" width="860" />
+<img src="https://raw.githubusercontent.com/ankitkumar746/media/de5c5d8b51ede2d2e3bbdf4c8c4d7a4f7723d794/asyncPrompts/gif/projects.gif" alt="Switching between three projects in the sidebar, collapsing it to a strip, and switching between light and dark themes" width="860" />
 
 - Each folder Claude works in is listed with its state and how many cards need you.
   Pin projects to the top, and reorder them by dragging, ⌥↑ / ⌥↓, or the ⋯ menu.
-- The bar at the bottom sends Claude something new (a task, a change of plan) without a card. Its replies show in the panel above the bar. It goes to the most recently active Claude session in the folder, or the one you pick; it needs live delivery.
+- Message Claude from the page: the bar at the bottom sends a new task or a
+  change of plan, and Claude's replies show in a panel above it. It goes to
+  the folder's most recently active session, or one you pick (live delivery
+  needed).
 - Ended sessions stay listed and answerable; answers wait for the next session.
 - Collapse the list to a strip. Light and dark themes.
 
 ### Cards you can answer cold
 
-<img src="https://raw.githubusercontent.com/ankitkumar746/asyncPrompts-media/681dd6555937b5bca697b75f90e2e19fdc417988/rich.gif" alt="Opening More on a suggestion to show highlighted SQL with a copy button and a sequence diagram, then a results table" width="860" />
+<img src="https://raw.githubusercontent.com/ankitkumar746/media/de5c5d8b51ede2d2e3bbdf4c8c4d7a4f7723d794/asyncPrompts/gif/rich.gif" alt="Opening More on a suggestion to show highlighted SQL with a copy button and a sequence diagram, then a results table" width="860" />
 
 - The question, a short background and what each option leads to are always
   shown. Evidence is one click away under **More**.
@@ -128,12 +131,16 @@ check, all at once. In the chat they share one scroll:
 
 ### Stay on top of many cards
 
-<img src="https://raw.githubusercontent.com/ankitkumar746/asyncPrompts-media/681dd6555937b5bca697b75f90e2e19fdc417988/focus.gif" alt="Filtering to P1 cards, opening one, viewing it full screen and returning" width="860" />
+<img src="https://raw.githubusercontent.com/ankitkumar746/media/de5c5d8b51ede2d2e3bbdf4c8c4d7a4f7723d794/asyncPrompts/gif/focus.gif" alt="Filtering to P1 cards, opening one, viewing it full screen and returning" width="860" />
 
 - Claude marks each card P1–P3 (with a reason); your own priority wins.
   Filter by priority, or pin a card to the top.
-- Cards fold to one line while Claude works on them. New cards arrive folded
-  (a header button switches that off); each section has Fold all / Unfold all.
+- Cards fold to one line while Claude works on them, and stay folded until you
+  open them ("New from Claude" when it replies). New cards arrive folded with a
+  blue dot (a header button switches that off); each section has Fold all /
+  Unfold all.
+- On a choice card, options you picked before are marked "✓ answered", so what
+  is left stands out.
 - Open any card full screen; summarize a long thread into one message.
 
 <details>
@@ -154,32 +161,15 @@ check, all at once. In the chat they share one scroll:
 
 **Requirements:** Node.js 20.11+ and Claude Code 2.1.80+ (for live delivery).
 
-```bash
-git clone https://github.com/ankitkumar746/asyncPrompts.git
-cd asyncPrompts
-npm ci
-npm run build
+The [Quick start](#quick-start) commands do the whole setup:
 
-# Register it with Claude Code for all your projects
-claude mcp add --scope user asyncPrompts -- node "$(pwd)/dist/server/index.js"
-```
-
-Start Claude Code with **live delivery** turned on:
-
-```bash
-claude --dangerously-load-development-channels server:asyncPrompts
-```
-
-To skip typing the flag every time, add a short alias to your shell (zsh shown;
-for bash use `~/.bashrc`), then start Claude with `claude-ap`:
-
-```bash
-echo "alias claude-ap='claude --dangerously-load-development-channels server:asyncPrompts'" >> ~/.zshrc
-source ~/.zshrc
-```
-
-It's a separate name on purpose: aliasing `claude` itself would put the flag in
-front of every `claude` command, including `claude mcp …`.
+1. `npm ci && npm run build` builds asyncPrompts.
+2. `claude mcp add --scope user …` registers it with Claude Code for all your
+   projects.
+3. The `claude-ap` alias starts Claude Code with **live delivery** turned on
+   (`claude --dangerously-load-development-channels server:asyncPrompts`). It
+   is a separate name on purpose: aliasing `claude` itself would put the flag
+   in front of every `claude` command, including `claude mcp …`.
 
 Then ask Claude something that needs your input, for example _"Plan the
 checkout feature and ask me whatever you need via asyncPrompts."_ Claude
@@ -229,13 +219,14 @@ stuck, click **Deliver now** on the card. Do this after pressing Esc: Claude Cod
 runs no hook when you interrupt, so otherwise answers wait up to 15 minutes.
 To undo, run `npm run hooks:install -- --remove` (it clears both forms).
 
-### Optional: context and plan usage in the project list
+### Optional: model, cost and plan usage in the project list
 
-Claude Code passes each session's context use, its cost estimate and, on Pro,
-Max and Ultra plans, your 5-hour and 7-day limits to its status line command.
-With asyncPrompts' status line installed, each project row shows how full its
-sessions' context is, and the foot of the project list shows your plan usage
-(or, with an API key, a list-price cost estimate).
+Claude Code passes each session's model, its cost estimate and, on Pro, Max
+and Ultra plans, your 5-hour and 7-day limits to its status line command. With
+asyncPrompts' status line installed, each project row shows its sessions'
+model and cost so far, and the foot of the project list shows your plan usage
+(or, with an API key, a list-price cost estimate). It stays in view while the
+projects scroll.
 
 ```bash
 npm run build                 # once: it runs dist/server/statusline.js
@@ -273,8 +264,9 @@ to you, so you can play with every feature.
 
 ## What the agent can do
 
-asyncPrompts gives the agent eight tools. It learns how to use them from the
-server's built-in instructions.
+asyncPrompts gives the agent eight tools (plus an internal one that the busy /
+idle hooks use). It learns how to use them from the server's built-in
+instructions.
 
 | Tool          | What it does                                                                                                                                      |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -291,29 +283,26 @@ Card types: **question** (free text), **single choice**, **multiple choice**
 (optionally with "Other"), **suggestion** (approve or reject) and **result**
 (acknowledge or comment).
 
-A card you have read can be folded to one line with the chevron in its
-corner. It stays folded until you open it, even when Claude replies: the row
-then says "New from Claude". New cards in "Needs you" start folded, with a
-blue dot until you open them, and show a line of their background; the rows
-button in the header makes them start open instead. "Fold all" on a section
-folds (or opens) every card in it. On a choice card, options you picked in an
-earlier answer are marked "✓ answered", so what is left stands out.
+Messages you send from the prompt bar reach Claude like answers, on a card of
+kind **prompt** (one per session, started only by you). Claude treats each as a
+new request and answers on that card with `reply`.
 
 ## Where your cards live
 
-Cards are saved under `~/.asyncPrompts/projects/<key>/` (`state.json` plus
-attachments), owner-only (`0700` folders, `0600` files). A folder's directory
-is made when its first card is saved. Resolved cards are
-dropped after 30 days, or at once with **Clear resolved cards** in the project's
-⋯ menu. **Remove project…** (offered once no session is connected, after a
-confirmation) deletes the folder's cards, open ones included, and its
-directory. **Rename…** in the same menu gives the project a name of your own,
-saved in its `state.json` (the folder itself isn't touched; a blank name goes
-back to the folder's). `ASYNC_PROMPTS_HOME` points asyncPrompts at another folder; existing cards
-aren't moved.
-If a folder's `state.json` can't be read, Claude says so ("asyncPrompts can't
-read its saved cards for this folder (see hub.log)") and the file is left
-untouched. The hub logs to `~/.asyncPrompts/hub.log`.
+- **On disk:** `~/.asyncPrompts/projects/<key>/` (`state.json` plus
+  attachments), owner-only (`0700` folders, `0600` files), made when the
+  folder's first card is saved. `ASYNC_PROMPTS_HOME` moves this elsewhere
+  (existing cards aren't moved).
+- **Clean-up:** resolved cards are dropped after 30 days, or at once with
+  **Clear resolved cards** in the project's ⋯ menu. **Remove project…**
+  (offered once no session is connected, after a confirmation) deletes the
+  folder's cards, open ones included, and its directory.
+- **Your name for it:** **Rename…** in the same menu saves a name in
+  `state.json`; the folder isn't touched, and a blank name goes back to the
+  folder's.
+- **If it can't be read:** Claude says so ("asyncPrompts can't read its saved
+  cards for this folder (see hub.log)") and the file is left untouched.
+- **Log:** `~/.asyncPrompts/hub.log`.
 
 An answer is pushed live only to the session that posted the card. If that
 session is gone, the answer waits until a session in the folder picks the card
@@ -376,7 +365,8 @@ root are the hub's, so the first session that starts it decides them;
 | `ASYNC_PROMPTS_PORT`         | `4545`            | Port of the hub's web server. If taken, a random port is used (warning in `hub.log`). The session that starts the hub decides |
 | `ASYNC_PROMPTS_HOME`         | `~/.asyncPrompts` | Data directory: cards, socket, log                                                                                            |
 | `ASYNC_PROMPTS_OPEN`         | `0`               | Set to `1` to open your default browser automatically instead of getting a link                                               |
-| `ASYNC_PROMPTS_SESSION_NAME` | folder name       | Label shown at the top of the page                                                                                            |
+| `ASYNC_PROMPTS_SESSION_NAME` | folder name       | Project label on the page, unless you rename the project                                                                      |
+| `ASYNC_PROMPTS_WEB_ROOT`     | built `dist/web`  | Folder the page is served from (for development). The session that starts the hub decides                                     |
 
 ## Security
 
@@ -405,7 +395,7 @@ npm run demo       # API + scripted agent on :4545
 npm run dev:web    # Vite dev server with hot reload, proxied to :4545
 npm run ci         # lint → typecheck → tests → build → e2e (all local)
 npm run media      # record the README GIFs into .media/ to review
-npm run media:publish  # push them to the asyncPrompts-media repo
+npm run media:publish  # push them to the shared media repo (github.com/ankitkumar746/media)
 ```
 
 The end-to-end tests and media capture use your installed **Google Chrome**

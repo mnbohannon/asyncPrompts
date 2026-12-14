@@ -2,7 +2,7 @@
  * Claude Code's status line command: `node statusline.js <claudePid>`.
  *
  * Claude Code runs it on every assistant message with the session's status
- * JSON on stdin (context window, cost, plan rate limits). It sends one
+ * JSON on stdin (model, cost, plan rate limits). It sends one
  * `usage` line to the hub socket, for the page's project list, then runs the
  * human's own status line command, if `<home>/statusline.json` names one
  * (`{ "next": "<command>" }`), with the same stdin, and prints its output
@@ -37,12 +37,9 @@ function windowOf(raw: unknown): LimitWindow | undefined {
 export function usageFrom(status: unknown): UsageReport {
   const s = obj(status);
   const usage: UsageReport = {};
-  const ctx = obj(s?.context_window);
-  if (ctx && 'used_percentage' in ctx) {
-    const pct = ctx.used_percentage;
-    if (pct === null) usage.contextPct = null;
-    else if (num(pct) !== undefined) usage.contextPct = pct as number;
-  }
+  const m = obj(s?.model);
+  const model = [m?.display_name, m?.id].find((v) => typeof v === 'string' && v.trim());
+  if (typeof model === 'string') usage.model = model.trim().slice(0, 60);
   const cost = num(obj(s?.cost)?.total_cost_usd);
   if (cost !== undefined) usage.costUsd = cost;
   const limits = obj(s?.rate_limits);

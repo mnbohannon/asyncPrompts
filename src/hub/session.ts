@@ -60,9 +60,7 @@ export class SessionLink {
   /** Its last tool call or hook report (the prompt bar's default target is the latest). */
   lastActiveAt: number;
   /** The latest status line report for this session (context, cost), if any. */
-  usage:
-    | { contextPct: number | null | undefined; costUsd: number | undefined; at: number }
-    | undefined;
+  usage: { model: string | undefined; costUsd: number | undefined; at: number } | undefined;
   readonly #store: SessionStore;
   readonly #connected: () => boolean;
   readonly #omp: boolean;

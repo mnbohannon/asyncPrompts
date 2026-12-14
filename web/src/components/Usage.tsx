@@ -1,5 +1,5 @@
 /**
- * Usage from Claude Code's status line: each project row's context, and the
+ * Usage from Claude Code's status line: each project row's model and cost, and the
  * plan's limits (or, pay-per-use, a cost estimate) at the foot of the list.
  * Shown only once a status line has reported (see src/statusline.ts).
  */
@@ -45,14 +45,23 @@ function Bar({ pct }: { pct: number }) {
   );
 }
 
-/** A row's context: one bar for the fullest session, each session's percentage. */
-export function ContextLine({ usage }: { usage: ProjectUsage }) {
-  if (usage.context.length === 0) return null;
-  const fullest = Math.max(...usage.context);
+/** A row's sessions: each one's model and cost so far ("Opus 5.5 · $4.82"). */
+export function SessionsLine({ usage }: { usage: ProjectUsage }) {
+  const parts = usage.sessions
+    .map((s) =>
+      [s.model, s.costUsd !== undefined ? money(s.costUsd) : undefined].filter(Boolean).join(' · '),
+    )
+    .filter(Boolean);
+  if (parts.length === 0) return null;
   return (
-    <span className="prow__ctx" title="Context used before Claude compacts, per session">
-      <Bar pct={fullest} />
-      {usage.context.map(pctText).join(' · ')} context
+    <span
+      className="prow__usage"
+      title="Model and cost so far (list-price estimate), per live session"
+    >
+      {parts.map((text, i) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: one line per session, in attach order
+        <span key={i}>{text}</span>
+      ))}
     </span>
   );
 }

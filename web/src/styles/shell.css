@@ -567,10 +567,25 @@
   }
 }
 
-/* A section's "Fold all" / "Unfold all", at the end of its rule. */
+/* A section's "Fold all" / "Unfold all", at the end of its rule: plain text
+   with a chevron, like Resolved's Show / Hide (up = fold, down = unfold). */
 .sec__fold {
   flex: none;
-  gap: 4px;
-  padding: 4px 10px;
-  font-size: var(--fs-meta);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 0;
+  border-radius: 8px;
+  font-size: var(--fs-small);
+  color: var(--c-ink-3);
+}
+.sec__fold:hover {
+  color: var(--c-ink);
+}
+.sec__fold-chev {
+  display: inline-flex;
+  transition: transform var(--dur-med) var(--ease-out);
+}
+.sec__fold[data-fold="fold"] .sec__fold-chev {
+  transform: rotate(180deg);
 }

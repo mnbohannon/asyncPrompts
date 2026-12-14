@@ -12,7 +12,7 @@
   position: sticky;
   top: 0;
   height: 100vh;
-  overflow-y: auto;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   padding: 22px 16px 20px;
@@ -58,13 +58,23 @@
   font-size: var(--fs-small);
   color: var(--c-ink-2);
 }
+/* the projects scroll; the head above and the plan usage below stay put */
+.sidebar__scroll {
+  flex: 1;
+  min-height: 0;
+  margin: 0 -16px;
+  padding: 0 16px 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .sidebar__list {
   display: grid;
   gap: 4px;
 }
 .sidebar__foot {
-  margin: auto 8px 0;
-  padding-top: 24px;
+  flex: none;
+  margin: 0 8px;
+  padding-top: 16px;
   font-size: var(--fs-meta);
   line-height: 1.5;
   color: var(--c-ink-3);
@@ -325,17 +335,16 @@
 .ubar i[data-tone="hot"] {
   background: var(--c-danger);
 }
-.prow__ctx {
+.prow__usage {
   display: grid;
-  grid-template-columns: 1fr auto;
-  align-items: center;
-  gap: 10px;
+  gap: 2px;
   margin-top: 6px;
   font-size: var(--fs-meta);
   color: var(--c-ink-3);
 }
 .usage {
-  margin: auto 0 0;
+  flex: none;
+  margin: 12px 0 0;
   padding: 12px 14px;
   display: grid;
   gap: 10px;

@@ -111,7 +111,7 @@ test('Clear resolved cards empties Resolved for that project only', async ({ pag
   await expect(clear).toHaveCSS('cursor', 'not-allowed');
 });
 
-test('usage from the status line: context on the row, plan limits at the foot of the list', async ({
+test('usage from the status line: model and cost on the row, plan limits at the foot of the list', async ({
   page,
 }) => {
   await open(page);
@@ -119,12 +119,13 @@ test('usage from the status line: context on the row, plan limits at the foot of
   await expect(plan).toHaveCount(0); // nothing reported yet: nothing shown
   const hour = 3_600_000;
   demo.usage({
-    contextPct: 74,
+    model: 'Opus 5.5',
     costUsd: 4.82,
     fiveHour: { usedPct: 82, resetsAt: Date.now() + 2 * hour },
     sevenDay: { usedPct: 31, resetsAt: Date.now() + 72 * hour },
   });
-  await expect(row(page, 'shop-api')).toContainText('74% context');
+  await expect(row(page, 'shop-api')).toContainText('Opus 5.5 · $4.82');
+  await expect(row(page, 'shop-api')).not.toContainText('context');
   await expect(plan).toContainText('5 hours');
   await expect(plan).toContainText('82%');
   await expect(plan).toContainText('7 days');
@@ -134,9 +135,25 @@ test('usage from the status line: context on the row, plan limits at the foot of
   await expect(projects(page).getByRole('region', { name: 'Pay-per-use' })).toHaveCount(0);
 });
 
+test('only the projects scroll: plan usage stays in view', async ({ page }) => {
+  for (const name of ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8']) {
+    await demo.addFolder(name, [{ id: 'q', kind: 'question', title: 'Which one?' }]);
+  }
+  await page.setViewportSize({ width: 1200, height: 560 });
+  await open(page);
+  demo.usage({ fiveHour: { usedPct: 40, resetsAt: Date.now() + 3_600_000 } });
+  const plan = projects(page).getByRole('region', { name: 'Plan usage' });
+  await expect(plan).toBeInViewport();
+  const list = page.locator('.sidebar__scroll');
+  await list.hover();
+  await page.mouse.wheel(0, 2000);
+  await expect(row(page, 'a1')).not.toBeInViewport();
+  await expect(plan).toBeInViewport();
+});
+
 test('pay-per-use (no plan limits reported) shows the cost estimate instead', async ({ page }) => {
   await open(page);
-  demo.usage({ contextPct: 12, costUsd: 4.82 });
+  demo.usage({ costUsd: 4.82 });
   const cost = projects(page).getByRole('region', { name: 'Pay-per-use' });
   await expect(cost).toContainText('$4.82');
   await expect(cost).toContainText('list-price estimate');

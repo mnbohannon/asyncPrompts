@@ -108,3 +108,31 @@ test('theme toggle switches and persists', async ({ page }) => {
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 });
+
+test('a single choice can be unpicked: clicking the picked option again clears it', async ({
+  page,
+}) => {
+  await page.goto(demo.newLaunchUrl());
+  const c = card(page, /Which payment provider/);
+  const stripe = c.getByRole('radio', { name: /^Stripe/ });
+  const other = c.getByRole('radio', { name: /^Adyen/ });
+  await c.locator('.opt', { hasText: 'Stripe' }).click();
+  await expect(stripe).toBeChecked();
+  await c.locator('.opt', { hasText: 'Stripe' }).click();
+  await expect(stripe).not.toBeChecked();
+  await expect(c.getByText('Nothing picked')).toHaveCount(0); // options still open
+  // Picking another, then arrowing, still moves the pick as a radio group does.
+  await c.locator('.opt', { hasText: 'Adyen' }).click();
+  await expect(other).toBeChecked();
+  await other.press('ArrowUp');
+  await expect(stripe).toBeChecked();
+  await expect(other).not.toBeChecked();
+  // Space on the picked option clears it too.
+  await stripe.press('Space');
+  await expect(stripe).not.toBeChecked();
+  // And the cleared pick survives a reload (the draft is saved).
+  await page.reload();
+  await expect(
+    card(page, /Which payment provider/).getByRole('radio', { checked: true }),
+  ).toHaveCount(0);
+});

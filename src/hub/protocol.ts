@@ -59,7 +59,7 @@ export type ReplyErrorCode = z.infer<typeof replyCode>;
 const limitWindow = z.object({ usedPct: z.number(), resetsAt: z.number() });
 /** A status line report (src/statusline.ts); fields it doesn't know are dropped. */
 const usageReport = z.object({
-  contextPct: z.number().nullable().optional(),
+  model: z.string().max(60).optional(),
   costUsd: z.number().optional(),
   fiveHour: limitWindow.optional(),
   sevenDay: limitWindow.optional(),
