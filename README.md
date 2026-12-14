@@ -16,9 +16,10 @@ A local web inbox for OMP, [Claude Code](https://claude.com/claude-code) and oth
 
 ### OMP: non-blocking questions
 
-Build this fork and load its extension in an interactive OMP session.
+This fork adds non-blocking questions to OMP.
+The agent posts each decision with `ask_async` and continues independent work.
+You answer in this browser inbox or in the OMP terminal with `/questions`.
 You do not need a separate question plugin or MCP server.
-Use Node.js 20.11 or later and OMP 19.5.1.
 
 From the checkout on macOS (zsh) or Linux (bash):
 
@@ -28,41 +29,7 @@ npm run build
 omp -e "$PWD/dist/server/omp/index.js"
 ```
 
-Ask OMP to use `ask_async` for each decision and continue independent work.
-The tool returns a card ID and revision after the hub saves the question.
-Use `single_choice` (default), `multi_choice` or `question` for free text.
-For a choice, supply two or more options with stable IDs.
-Set `allowOther` to accept a custom choice.
-Name the work that must wait in `blockedWork` and other available tasks in `independentWork`.
-
-Open `/questions` in OMP or `/questions web` for the browser.
-In the terminal, select a question and choose an answer or **Ask for details**.
-For multiple choices, toggle the options and select **Review selections**.
-Add an optional note and confirm the answer.
-Escape cancels the current input without approval.
-
-In the browser, use **Send reply** or **Send reply only** to ask for details without a decision.
-OMP can reply in the card with `question_update`.
-For free text, select **Send answer** to submit a decision.
-The keyboard shortcut on a free-text card sends a reply, not a decision.
-For choices, select the options, add an optional note and send the choice.
-The first valid answer in either interface closes the card.
-The inbox does not replace permission prompts.
-
-Use the hub and OMP extension from the same build.
-The hub can read older cards. Older builds cannot read a project after it saves a structured form.
-Use the same OMP session and branch to recover an answer.
-Another session in the same folder cannot take it over.
-
-The browser and terminal use the same local hub.
-If the hub stops, the extension tries to reconnect to the same store.
-If the connection fails, keep dependent work on hold and use `/questions` to reconnect.
-For a new browser link after a restart, use `/questions web`.
-**Recorded by OMP** means the original session recorded the message, not that the agent finished the task.
-If the receipt is unconfirmed, check the original conversation before you act.
-The extension does not automatically repeat an uncertain submission.
-To disable it, start OMP without the extension.
-Keep the hub data directory for recovery. Use a build that supports its saved file version.
+[docs/OMP.md](docs/OMP.md) gives the supported versions, setup, use, recovery, rollback and the acceptance check.
 
 ### Quick start
 

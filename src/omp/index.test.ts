@@ -5,9 +5,17 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Hub } from '../hub/hub.js';
 import { projectKey } from '../hub/persist.js';
 import { serveHub } from '../hub/socket-server.js';
+import type * as Spawn from '../hub/spawn.js';
+import { ensureHub } from '../hub/spawn.js';
 import { Delivery, startBranch } from './delivery.js';
 import type { Context, Entry, Host } from './host.js';
 import asyncPrompts from './index.js';
+
+// Keep the real hub start. A test can hold or fail one start to simulate an outage.
+vi.mock('../hub/spawn.js', async (original) => {
+  const actual = await original<typeof Spawn>();
+  return { ...actual, ensureHub: vi.fn(actual.ensureHub) };
+});
 
 const question = {
   title: 'Which shape?',
@@ -94,6 +102,7 @@ afterEach(async () => {
   await stop();
   await hub.close();
   vi.unstubAllEnvs();
+  vi.mocked(ensureHub).mockReset();
   vi.useRealTimers();
   rmSync(home, { recursive: true, force: true });
 });
@@ -357,4 +366,105 @@ it('requires a matching journal event, not a send call, and respects an explicit
   expect(agent.sendMessage).toHaveBeenCalledTimes(1);
   startBranch(agent.host);
   await expect(delivery.accept(reply)).rejects.toThrow('Inactive OMP branch');
+});
+
+it('reconnects after a hub outage to the same store and delivers an answer saved meanwhile once', async () => {
+  const first = await post();
+  const second = await post();
+  first.store.humanReply(first.id, {
+    choices: ['circle'],
+    revision: first.revision,
+    clientId: 'before',
+  });
+  await vi.waitFor(() =>
+    expect(first.store.get(first.id)?.thread.at(-1)?.delivery).toBe('delivered'),
+  );
+  let requested!: () => void;
+  const asked = new Promise<void>((resolve) => {
+    requested = resolve;
+  });
+  let release!: () => void;
+  const restarted = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  // The extension asks for a hub. Hold it until the test starts the hub again.
+  vi.mocked(ensureHub).mockImplementationOnce(async (dir) => {
+    requested();
+    await restarted;
+    return join(dir, 'hub.sock');
+  });
+  await stop();
+  await asked;
+  second.store.humanReply(second.id, {
+    choices: ['square'],
+    revision: second.revision,
+    clientId: 'during',
+  });
+  expect(agent.sendMessage).toHaveBeenCalledTimes(1);
+  stop = await serveHub(hub, join(home, 'hub.sock'));
+  release();
+  await vi.waitFor(() =>
+    expect(second.store.get(second.id)?.thread.at(-1)?.delivery).toBe('delivered'),
+  );
+  expect(agent.sendMessage.mock.calls.map(([payload]) => payload.details)).toEqual([
+    expect.objectContaining({ id: first.id }),
+    expect.objectContaining({ id: second.id }),
+  ]);
+  expect(agent.ctx.ui.notify).not.toHaveBeenCalledWith(
+    expect.stringContaining('disconnected'),
+    'warning',
+  );
+  expect(hub.project(projectKey(home))?.store).toBe(first.store);
+});
+
+it('reports a hub that does not come back and reconnects through /questions', async () => {
+  const { id, store, revision } = await post();
+  vi.mocked(ensureHub).mockRejectedValueOnce(new Error('the asyncPrompts hub did not answer'));
+  await stop();
+  await vi.waitFor(() =>
+    expect(agent.ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining('asyncPrompts disconnected'),
+      'warning',
+    ),
+  );
+  store.humanReply(id, { choices: ['square'], revision, clientId: 'while-down' });
+  expect(agent.sendMessage).not.toHaveBeenCalled();
+  stop = await serveHub(hub, join(home, 'hub.sock'));
+  await agent.answer();
+  await vi.waitFor(() => expect(store.get(id)?.thread.at(-1)?.delivery).toBe('delivered'));
+  expect(agent.sendMessage).toHaveBeenCalledTimes(1);
+});
+
+it('refuses a browser submission after a terminal answer and keeps the terminal answer', async () => {
+  const { id, store, revision } = await post();
+  await agent.answer();
+  await vi.waitFor(() => expect(store.get(id)?.thread.at(-1)?.delivery).toBe('delivered'));
+  const terminal = store.get(id)?.thread.at(-1);
+  expect(() =>
+    store.submit(id, {
+      revision,
+      clientId: 'browser',
+      answers: [{ fieldId: 'choice', value: 'square' }],
+    }),
+  ).toThrow('already answered');
+  expect(store.get(id)?.thread.at(-1)).toEqual(terminal);
+  expect(store.get(id)?.thread.filter((message) => message.submission)).toHaveLength(1);
+  expect(agent.sendMessage).toHaveBeenCalledTimes(1);
+});
+
+it('delivers a decision to a busy session beside the current turn', async () => {
+  const { id, store, revision } = await post();
+  agent.ctx.isIdle = () => false;
+  store.humanReply(id, { choices: ['square'], revision, clientId: 'busy' });
+  await vi.waitFor(() => expect(store.get(id)?.thread.at(-1)?.delivery).toBe('delivered'));
+  expect(agent.sendMessage).toHaveBeenCalledWith(
+    expect.objectContaining({
+      details: expect.objectContaining({
+        id,
+        kind: 'decision',
+        choice: { id: 'square', label: 'Square' },
+      }),
+    }),
+    { deliverAs: 'aside' },
+  );
 });
