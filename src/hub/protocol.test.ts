@@ -613,10 +613,10 @@ describe('socket protocol', () => {
         t: 'usage',
         claudePid: 2000,
         cwd: folder,
-        usage: { contextPct: 40, costUsd: 2, fiveHour: { usedPct: 10, resetsAt: 9e12 } },
+        usage: { model: 'Opus 5.5', costUsd: 2, fiveHour: { usedPct: 10, resetsAt: 9e12 } },
       }),
     );
-    await until(() => link?.usage?.contextPct === 40);
+    await until(() => link?.usage?.model === 'Opus 5.5');
     expect(hub.account()?.fiveHour).toEqual({ usedPct: 10, resetsAt: 9e12 });
     expect(r.lines).toEqual([]); // one-shot, no reply
   });

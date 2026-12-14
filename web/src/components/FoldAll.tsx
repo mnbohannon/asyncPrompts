@@ -9,13 +9,15 @@ export function FoldAll({ section, label }: { section: FoldSection; label: strin
   return (
     <button
       type="button"
-      className="btn btn--outline sec__fold"
+      className="sec__fold"
       data-fold={fold ? 'fold' : 'unfold'}
       aria-label={`${fold ? 'Fold' : 'Unfold'} all cards in ${label}`}
       onClick={() => foldSection(section, fold)}
     >
-      <ChevronIcon />
       {fold ? 'Fold all' : 'Unfold all'}
+      <span className="sec__fold-chev">
+        <ChevronIcon />
+      </span>
     </button>
   );
 }

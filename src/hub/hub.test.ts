@@ -751,7 +751,7 @@ describe('Hub: every project, for the sidebar', () => {
     ).toEqual(['open']);
   });
 
-  it('usage from the status line: context per live session on its row, plan limits account-wide', async () => {
+  it('usage from the status line: model and cost per live session on its row, plan limits account-wide', async () => {
     let now = 1_000_000;
     const hub = await startHub({ now: () => now });
     const events: import('./hub.js').HubEvent[] = [];
@@ -763,18 +763,25 @@ describe('Hub: every project, for the sidebar', () => {
     expect(hub.account()).toBeUndefined();
 
     const fiveHour = { usedPct: 82, resetsAt: now + 3_600_000 };
-    hub.usage({ claudePid: 2000 }, { contextPct: 74, costUsd: 4.5, fiveHour });
+    hub.usage({ claudePid: 2000 }, { model: 'Opus 5.5', costUsd: 4.5, fiveHour });
     expect(events).toContainEqual({ type: 'projects' });
     now += 1000;
-    hub.usage({ claudePid: 3000 }, { contextPct: 22, costUsd: 1.25 });
-    hub.usage({ claudePid: 9999, cwd: '/elsewhere' }, { contextPct: 99 }); // no such session
-    expect(hub.projects()[0]?.usage).toEqual({ context: [74, 22], costUsd: 5.75, at: now });
+    hub.usage({ claudePid: 3000 }, { model: 'Sonnet 5.5', costUsd: 1.25 });
+    hub.usage({ claudePid: 9999, cwd: '/elsewhere' }, { costUsd: 99 }); // no such session
+    expect(hub.projects()[0]?.usage).toEqual({
+      sessions: [
+        { model: 'Opus 5.5', costUsd: 4.5 },
+        { model: 'Sonnet 5.5', costUsd: 1.25 },
+      ],
+      costUsd: 5.75,
+      at: now,
+    });
     // The last report without limits doesn't wipe them: they are account-wide.
     expect(hub.account()).toEqual({ fiveHour, at: now - 1000 });
 
-    // Early in a session the context is null: left out, cost kept.
-    hub.usage({ claudePid: 3000 }, { contextPct: null, costUsd: 1.5 });
-    expect(hub.projects()[0]?.usage?.context).toEqual([74]);
+    // A report without a model keeps the cost; nothing is made up.
+    hub.usage({ claudePid: 3000 }, { costUsd: 1.5 });
+    expect(hub.projects()[0]?.usage?.sessions[1]).toEqual({ costUsd: 1.5 });
 
     // A window past its reset is dropped.
     now = fiveHour.resetsAt + 1;
@@ -782,7 +789,10 @@ describe('Hub: every project, for the sidebar', () => {
 
     // A session that leaves takes its usage with it.
     hub.detach(b.sessionId);
-    expect(hub.projects()[0]?.usage).toMatchObject({ context: [74], costUsd: 4.5 });
+    expect(hub.projects()[0]?.usage).toMatchObject({
+      sessions: [{ model: 'Opus 5.5', costUsd: 4.5 }],
+      costUsd: 4.5,
+    });
     hub.detach(a.sessionId);
     expect(hub.projects()[0]?.usage).toBeUndefined();
   });

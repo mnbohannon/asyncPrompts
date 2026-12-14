@@ -251,6 +251,14 @@ export function Composer({ item, draft, action, focusCarry }: ComposerProps) {
       draft.update({ choices: [id], optionsVersion });
     }
   };
+  // A radio can't be unchecked by the browser: clicking the picked option
+  // again (or Space on it, which fires no click once checked) clears it. A click that picks a new one (mouse or
+  // arrow keys) sees the pick from before it, so it never clears.
+  const unpick = (id: string) => {
+    if (multi || !picked.includes(id)) return;
+    if (action.error) action.dismiss();
+    draft.update({ choices: [], optionsVersion: undefined });
+  };
 
   let fields: ReactNode;
   let actions: ReactNode;
@@ -361,6 +369,13 @@ export function Composer({ item, draft, action, focusCarry }: ComposerProps) {
                   name={`choice-${item.id}`}
                   checked={picked.includes(option.id)}
                   onChange={(e) => toggle(option.id, e.target.checked)}
+                  onClick={() => unpick(option.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === ' ' && !multi && picked.includes(option.id)) {
+                      e.preventDefault();
+                      unpick(option.id);
+                    }
+                  }}
                 />
                 <span className="opt__mark" aria-hidden="true" />
                 <span className="opt__text">
@@ -383,6 +398,13 @@ export function Composer({ item, draft, action, focusCarry }: ComposerProps) {
                   onChange={(e) => {
                     toggle(OTHER, e.target.checked);
                     if (e.target.checked) otherRef.current?.focus();
+                  }}
+                  onClick={() => unpick(OTHER)}
+                  onKeyDown={(e) => {
+                    if (e.key === ' ' && !multi && picked.includes(OTHER)) {
+                      e.preventDefault();
+                      unpick(OTHER);
+                    }
                   }}
                 />
                 <span className="opt__mark" aria-hidden="true" />

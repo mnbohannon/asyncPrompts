@@ -268,7 +268,10 @@ export class Project {
     const reports = [...this.sessions].flatMap((l) => (l.usage ? [l.usage] : []));
     if (reports.length === 0) return undefined;
     return {
-      context: reports.flatMap((r) => (typeof r.contextPct === 'number' ? [r.contextPct] : [])),
+      sessions: reports.map((r) => ({
+        ...(r.model !== undefined && { model: r.model }),
+        ...(r.costUsd !== undefined && { costUsd: r.costUsd }),
+      })),
       costUsd: reports.reduce((sum, r) => sum + (r.costUsd ?? 0), 0),
       at: Math.max(...reports.map((r) => r.at)),
     };
@@ -920,7 +923,7 @@ export class Hub {
   }
 
   /**
-   * The status line reported on a Claude session: its context and cost go on
+   * The status line reported on a Claude session: its model and cost go on
    * the session (matched like `activity`), plan limits are account-wide, so
    * they are kept from any report that has them.
    */
@@ -928,7 +931,7 @@ export class Hub {
     const at = this.#now();
     const targets = this.#match(match);
     for (const link of targets) {
-      link.usage = { contextPct: report.contextPct, costUsd: report.costUsd, at };
+      link.usage = { model: report.model, costUsd: report.costUsd, at };
     }
     const { fiveHour, sevenDay, spend } = report;
     if (fiveHour || sevenDay || spend) {
