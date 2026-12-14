@@ -37,6 +37,7 @@
     "build:web": "vite build --config web/vite.config.ts && node scripts/stamp-build.mjs",
     "demo": "tsx scripts/demo.ts",
     "test:e2e": "playwright test",
+    "acceptance:omp": "npm run build && tsx scripts/omp-acceptance.ts",
     "media": "tsx scripts/media.ts",
     "media:publish": "tsx scripts/publish-media.ts",
     "hooks:install": "tsx scripts/install-hooks.ts",
